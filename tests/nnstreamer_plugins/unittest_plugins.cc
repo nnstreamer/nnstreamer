@@ -1936,7 +1936,7 @@ _push_tensor_of_size (GstHarness *h, gsize size)
 typedef struct {
   GstElement *element; /**< tensor_transform to be changed */
   gint stop; /**< set to stop the thread */
-  guint changes; /**< number of times the properties were changed */
+  gint changes; /**< number of times the properties were changed */
 } transform_prop_changer_s;
 
 /**
@@ -1955,7 +1955,7 @@ _toggle_transform_props (gpointer user_data)
     g_object_get (data->element, "option", &option, NULL);
     g_free (option);
 
-    data->changes++;
+    g_atomic_int_inc (&data->changes);
     g_thread_yield ();
   }
 
@@ -1998,6 +1998,10 @@ TEST (testTensorTransform, optionChangeFromAnotherThread)
   data.stop = 0;
   data.changes = 0;
   thread = g_thread_new ("transform-props", _toggle_transform_props, &data);
+
+  /* The thread may not be scheduled before the last buffer, wait for it. */
+  for (i = 0; i < 10000U && !g_atomic_int_get (&data.changes); i++)
+    g_usleep (1000);
 
   for (b = 0; b < num_buffers && mismatched == 0; b++) {
     guint8 delta;
@@ -2044,7 +2048,7 @@ TEST (testTensorTransform, optionChangeFromAnotherThread)
 
   EXPECT_EQ (mismatched, 0U);
   EXPECT_EQ (b, num_buffers);
-  EXPECT_GT (data.changes, 0U);
+  EXPECT_GT (g_atomic_int_get (&data.changes), 0);
 
   gst_harness_teardown (h);
 }
