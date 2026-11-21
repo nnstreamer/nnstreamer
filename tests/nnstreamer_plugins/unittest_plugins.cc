@@ -1936,7 +1936,7 @@ _push_tensor_of_size (GstHarness *h, gsize size)
 typedef struct {
   GstElement *element; /**< tensor_transform to be changed */
   gint stop; /**< set to stop the thread */
-  guint changes; /**< number of times the properties were changed */
+  gint changes; /**< number of times the properties were changed */
 } transform_prop_changer_s;
 
 /**
@@ -1955,7 +1955,7 @@ _toggle_transform_props (gpointer user_data)
     g_object_get (data->element, "option", &option, NULL);
     g_free (option);
 
-    data->changes++;
+    g_atomic_int_inc (&data->changes);
     g_thread_yield ();
   }
 
@@ -1979,6 +1979,7 @@ TEST (testTensorTransform, optionChangeFromAnotherThread)
   GstMapInfo info;
   GThread *thread;
   guint i, b, mismatched = 0;
+  gint seen = 0;
 
   h = gst_harness_new ("tensor_transform");
   ASSERT_TRUE (NULL != h);
@@ -2001,6 +2002,17 @@ TEST (testTensorTransform, optionChangeFromAnotherThread)
 
   for (b = 0; b < num_buffers && mismatched == 0; b++) {
     guint8 delta;
+
+    /* The thread may not be scheduled while buffers flow, wait for a change. */
+    if (b % 50U == 0U) {
+      for (i = 0; i < 10000U && g_atomic_int_get (&data.changes) == seen; i++)
+        g_usleep (1000);
+      if (g_atomic_int_get (&data.changes) == seen) {
+        ADD_FAILURE () << "no property change while waiting at buffer " << b;
+        break;
+      }
+      seen = g_atomic_int_get (&data.changes);
+    }
 
     in_buf = gst_harness_create_buffer (h, array_size);
     mem = gst_buffer_peek_memory (in_buf, 0);
@@ -2044,7 +2056,7 @@ TEST (testTensorTransform, optionChangeFromAnotherThread)
 
   EXPECT_EQ (mismatched, 0U);
   EXPECT_EQ (b, num_buffers);
-  EXPECT_GT (data.changes, 0U);
+  EXPECT_GT (g_atomic_int_get (&data.changes), 0);
 
   gst_harness_teardown (h);
 }
