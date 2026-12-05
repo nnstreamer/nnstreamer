@@ -208,8 +208,12 @@ class NNSTensorDebugTest : public ::testing::Test
    */
   void expect_collected ()
   {
+#ifndef GST_DISABLE_GST_DEBUG
     size_t gst_before = gst_log ().size ();
+#endif
+#if !defined(__TIZEN__) && !defined(__ANDROID__)
     size_t console_before = console_log ().size ();
+#endif
 
     configure (TDBG_OUTPUT_CONSOLE_I | TDBG_OUTPUT_GSTDBG_I, TDBG_CAP_DISABLED,
         TDBG_META_TIMESTAMP);
