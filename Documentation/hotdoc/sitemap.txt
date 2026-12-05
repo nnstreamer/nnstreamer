@@ -43,6 +43,7 @@ index.md
 		gst/nnstreamer/elements/gsttensor_sink.md
 		gst/nnstreamer/elements/gsttensor_aggregator.md
 		gst/nnstreamer/elements/gsttensor_converter.md
+		gst/nnstreamer/elements/gsttensor_debug.md
 		gst/nnstreamer/elements/gsttensor_decoder.md
 		gst/nnstreamer/tensor_filter/README.md
 		gst/nnstreamer/elements/gsttensor_if.md

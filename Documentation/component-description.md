@@ -157,6 +157,8 @@ In this page, we focus on the status of each elements. For requirements and desi
   - This element crops a tensor stream based on the values of another tensor stream. Unlike the conventional gstreamer crop elements, which crop data frames based on the property values given outside from the pipeline, this element crop data frames based on the streamed values in the pipeline. Thus, users can crop tensors with the inference results or sensor data directly without involving external threads; e.g., cropping out detected objects from a video stream, to create a video stream focussing on a specific object. This element uses flexible tensors because the crop-size varies dynamically.
 - [tensor\_rate](https://github.com/nnstreamer/nnstreamer/tree/main/gst/nnstreamer/elements/gsttensor_rate.c) (stable)
   - This element controls a frame rate of tensors streams. Users can also control QoS with throttle property.
+- [tensor\_debug](https://github.com/nnstreamer/nnstreamer/tree/main/gst/nnstreamer/elements/gsttensor_debug.md) (experimental)
+  - This element logs the details of a tensor stream at its position in a pipeline: the caps of the stream, the type, dimension and size of the tensors of each buffer (read from the tensor headers for flexible and sparse streams), and the timestamps and the tensor-query client id of each buffer. Users choose when they are logged and whether they go to the console or to the GStreamer debug log. The buffers are passed through without modification.
 - [tensor\_src\_iio](https://github.com/nnstreamer/nnstreamer/tree/main/gst/nnstreamer/elements/gsttensor_src.md) (stable)
   - Requires GStreamer 1.8 or above.
   - Creates tensor streams from Linux iio (sensors) device nodes.

@@ -300,6 +300,16 @@ if gtest_dep.found()
 
     test('unittest_rate', unittest_rate, env: testenv)
 
+    # Run unittest_debug
+    unittest_debug = executable('unittest_debug',
+      join_paths('nnstreamer_debug', 'unittest_debug.cc'),
+      dependencies: [nnstreamer_unittest_deps, nnstreamer_internal_deps],
+      install: get_option('install-test'),
+      install_dir: unittest_install_dir
+    )
+
+    test('unittest_debug', unittest_debug, env: testenv)
+
     # Run unittest_latency
     unittest_latency = executable('unittest_latency',
       join_paths('nnstreamer_latency', 'unittest_latency.cc'),
