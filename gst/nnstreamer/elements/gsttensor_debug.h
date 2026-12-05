@@ -93,6 +93,11 @@ struct _GstTensorDebug
   tdbg_output_mode output_mode;
   tdbg_cap_mode cap_mode;
   tdbg_meta_mode meta_mode;
+
+  GstCaps *caps; /**< the caps of the stream */
+  gboolean caps_updated; /**< TRUE if the caps have not been logged since they were set */
+  GstTensorsConfig config; /**< the tensors configuration of the caps */
+  GstTensorsInfo last_info; /**< the tensors of the last flexible or sparse buffer, to find their updates */
 };
 
 /**

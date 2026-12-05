@@ -9,6 +9,7 @@ NNStreamer elements are the basic building blocks for managing neural network pi
 * [Tensor Aggregator](/gst/nnstreamer/elements/gsttensor_aggregator.md)
 * [Tensor Converter](/gst/nnstreamer/elements/gsttensor_converter.md)
 * Tensor Crop
+* [Tensor Debug](/gst/nnstreamer/elements/gsttensor_debug.md)
 * [Tensor Decoder](/gst/nnstreamer/elements/gsttensor_decoder.md)
 * [Tensor If](/gst/nnstreamer/elements/gsttensor_if.md)
 * Tensor Mux / Demux
