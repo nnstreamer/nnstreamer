@@ -27,7 +27,7 @@ if [[ -d $PATH_TO_PLUGIN ]]; then
     if [[ -d ${ini_path} ]]; then
         check=$(ls ${ini_path} | grep -E 'litert\.(so|dylib)')
         if [[ ! $check ]]; then
-            echo "Cannot find litert shared lib"
+            writef "${Yellow}SKIPPED${NC}: litert sub-plugin not built (no litert shared lib in ${ini_path})"
             report
             exit
         fi
@@ -42,7 +42,7 @@ else
         value=${path##*=}
 
         if [[ $key != "filters" ]]; then
-            echo "String Error"
+            writef "${Yellow}SKIPPED${NC}: cannot parse the filters path in ${ini_file}"
             report
             exit
         fi
@@ -50,17 +50,17 @@ else
         if [[ -d ${value} ]]; then
             check=$(ls ${value} | grep -E 'litert\.(so|dylib)')
             if [[ ! $check ]]; then
-                echo "Cannot find litert lib"
+                writef "${Yellow}SKIPPED${NC}: litert sub-plugin not installed (no litert shared lib in ${value})"
                 report
                 exit
             fi
         else
-            echo "Cannot find ${value}"
+            writef "${Yellow}SKIPPED${NC}: cannot find the filters path ${value}"
             report
             exit
         fi
     else
-        echo "Cannot identify nnstreamer.ini"
+        writef "${Yellow}SKIPPED${NC}: neither ${PATH_TO_PLUGIN} nor ${ini_file} exists"
         report
         exit
     fi
