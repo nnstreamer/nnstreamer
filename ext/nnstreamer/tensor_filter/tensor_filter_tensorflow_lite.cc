@@ -27,6 +27,7 @@
  */
 
 #include <algorithm>
+#include <dlfcn.h>
 #include <limits.h>
 #include <stdexcept>
 #include <thread>
@@ -105,6 +106,11 @@
 #endif
 
 /**
+ * @brief The registerer a custom-op library exports unless CustomOpRegisterer names another.
+ */
+#define TFLITE_CUSTOM_OP_REGISTERER "nnstreamer_tflite_register_custom_ops"
+
+/**
  * @brief Macro for debug mode.
  */
 #ifndef DBG
@@ -156,6 +162,8 @@ typedef struct {
   GHashTable *ext_delegate_kv_table; /**< external delegate key values options */
   QNNBackendType qnn_backend_type; /**< QNN Delegate backend type */
   QNNPerformanceMode qnn_performance_mode; /**< QNN Delegate performance mode */
+  gchar *custom_op_lib_path; /**< path to the library registering custom ops */
+  gchar *custom_op_registerer; /**< registerer function in the custom-op library */
 } tflite_option_s;
 
 /**
@@ -186,7 +194,8 @@ class TFLiteInterpreter
   ~TFLiteInterpreter ();
 
   int invoke (const GstTensorMemory *input, GstTensorMemory *output);
-  int loadModel (int num_threads, tflite_delegate_e delegate);
+  int loadModel (int num_threads, tflite_delegate_e delegate,
+      const char *op_lib, const char *op_registerer);
 
   int setInputTensorProp ();
   int setOutputTensorProp ();
@@ -195,6 +204,8 @@ class TFLiteInterpreter
   void setModelPath (const char *model_path);
   void setExtDelegate (const char *lib_path, GHashTable *key_val);
   void getExtDelegate (const char **lib_path, GHashTable **key_val);
+  void setCustomOp (const char *lib_path, const char *registerer);
+  void getCustomOp (const char **lib_path, const char **registerer);
   /** @brief get current model path */
   const char *getModelPath ()
   {
@@ -252,7 +263,11 @@ class TFLiteInterpreter
   GHashTable *ext_delegate_kv_table; /**< external delegate key values options */
   QNNBackendType qnn_backend_type; /**< QNN Delegate backend type */
   QNNPerformanceMode qnn_performance_mode; /**< QNN Delegate performance mode */
+  char *custom_op_lib_path; /**< path to the library registering custom ops */
+  char *custom_op_registerer; /**< registerer function in the custom-op library */
 
+  /* The interpreter runs the kernels of the custom-op library: keep the library until it is gone. */
+  std::unique_ptr<void, int (*) (void *)> custom_op_lib;
   /* The interpreter uses the delegate and the model: declare it last so it is destroyed first. */
   tflite::Interpreter::TfLiteDelegatePtr delegate_ptr; /**< single delegate supported */
   std::unique_ptr<tflite::FlatBufferModel> model;
@@ -266,6 +281,8 @@ class TFLiteInterpreter
   tensor_type getTensorType (TfLiteType tfType);
   int getTensorDim (int tensor_idx, tensor_dim dim);
   int setTensorProp (const std::vector<int> &tensor_idx_list, GstTensorsInfo *tensorMeta);
+  void *registerCustomOps (tflite::MutableOpResolver &resolver,
+      const char *op_lib, const char *op_registerer);
 
   friend class TFLiteCore;
 };
@@ -279,7 +296,7 @@ class TFLiteCore
   TFLiteCore (const GstTensorFilterProperties *prop);
   ~TFLiteCore ();
   int init (tflite_option_s *option);
-  int loadModel ();
+  int loadModel (const char *op_lib, const char *op_registerer);
   int setInputTensorProp ();
   int setOutputTensorProp ();
   int getInputTensorDim (GstTensorsInfo *info);
@@ -319,7 +336,8 @@ G_LOCK_DEFINE_STATIC (slock);
  * @brief TFLiteInterpreter constructor
  */
 TFLiteInterpreter::TFLiteInterpreter ()
-    : delegate_ptr (nullptr, [] (TfLiteDelegate *) {})
+    : custom_op_lib (nullptr, dlclose),
+      delegate_ptr (nullptr, [] (TfLiteDelegate *) {})
 {
   interpreter = nullptr;
   model = nullptr;
@@ -328,6 +346,8 @@ TFLiteInterpreter::TFLiteInterpreter ()
   ext_delegate_kv_table = nullptr;
   qnn_backend_type = QNN_BACKEND_UNDEFINED;
   qnn_performance_mode = QNN_PERFMODE_Default;
+  custom_op_lib_path = nullptr;
+  custom_op_registerer = nullptr;
 
   g_mutex_init (&mutex);
 
@@ -348,6 +368,8 @@ TFLiteInterpreter::~TFLiteInterpreter ()
   g_free (ext_delegate_path);
   if (ext_delegate_kv_table)
     g_hash_table_unref (ext_delegate_kv_table);
+  g_free (custom_op_lib_path);
+  g_free (custom_op_registerer);
 
   gst_tensors_info_free (&inputTensorMeta);
   gst_tensors_info_free (&outputTensorMeta);
@@ -454,10 +476,13 @@ TFLiteInterpreter::invoke (const GstTensorMemory *input, GstTensorMemory *output
 
 /**
  * @brief Internal implementation of TFLiteCore's loadModel()
+ * @param op_lib the custom-op library to register the ops of, or nullptr
+ * @param op_registerer the registerer in op_lib, or nullptr for the default
  * @return 0 if OK. non-zero if error.
  */
 int
-TFLiteInterpreter::loadModel (int num_threads, tflite_delegate_e delegate_e)
+TFLiteInterpreter::loadModel (int num_threads, tflite_delegate_e delegate_e,
+    const char *op_lib, const char *op_registerer)
 {
   TfLiteDelegate *delegate;
   std::unique_ptr<tflite::FlatBufferModel> new_model;
@@ -477,14 +502,26 @@ TFLiteInterpreter::loadModel (int num_threads, tflite_delegate_e delegate_e)
    * model->error_reporter ();
    */
 
-  interpreter = nullptr;
-  model = std::move (new_model);
-
 #ifdef TFLITE_RESOLVER_WITHOUT_DEFAULT_DELEGATES
   tflite::ops::builtin::BuiltinOpResolverWithoutDefaultDelegates resolver;
 #else
   tflite::ops::builtin::BuiltinOpResolver resolver;
 #endif
+  /* register before the current interpreter, which other filters may share, is destroyed */
+  std::unique_ptr<void, int (*) (void *)> new_custom_op_lib (nullptr, dlclose);
+  if (op_lib) {
+    new_custom_op_lib.reset (registerCustomOps (resolver, op_lib, op_registerer));
+    if (!new_custom_op_lib)
+      return -2;
+  }
+
+  interpreter = nullptr;
+  model = std::move (new_model);
+  if (new_custom_op_lib)
+    custom_op_lib = std::move (new_custom_op_lib);
+  /* from here on, the interpreter is built with these custom ops */
+  setCustomOp (op_lib, op_registerer);
+
   tflite::InterpreterBuilder (*model, resolver) (&interpreter);
   if (!interpreter) {
     ml_loge ("Failed to construct interpreter\n");
@@ -926,6 +963,65 @@ TFLiteInterpreter::getExtDelegate (const char **lib_path, GHashTable **key_val)
 }
 
 /**
+ * @brief update the custom-op library path and its registerer
+ */
+void
+TFLiteInterpreter::setCustomOp (const char *lib_path, const char *registerer)
+{
+  char *new_lib_path = g_strdup (lib_path);
+  char *new_registerer = g_strdup (registerer);
+
+  g_free (custom_op_lib_path);
+  custom_op_lib_path = new_lib_path;
+  g_free (custom_op_registerer);
+  custom_op_registerer = new_registerer;
+}
+
+/**
+ * @brief get the custom-op library path and its registerer
+ */
+void
+TFLiteInterpreter::getCustomOp (const char **lib_path, const char **registerer)
+{
+  *lib_path = custom_op_lib_path;
+  *registerer = custom_op_registerer;
+}
+
+/**
+ * @brief Load the custom-op library and let its registerer add its ops to the resolver.
+ * @details The registerer has the signature of the custom_op_registerers of
+ *          TensorFlow Lite Python: void (*) (tflite::MutableOpResolver *).
+ *          The caller keeps the library loaded as long as the interpreter
+ *          built from the resolver, which runs its kernels.
+ * @return the handle of the library, or nullptr if the library or the registerer is not found.
+ */
+void *
+TFLiteInterpreter::registerCustomOps (tflite::MutableOpResolver &resolver,
+    const char *op_lib, const char *op_registerer)
+{
+  const char *name = op_registerer ? op_registerer : TFLITE_CUSTOM_OP_REGISTERER;
+  void (*registerer) (tflite::MutableOpResolver *);
+  void *handle;
+
+  handle = dlopen (op_lib, RTLD_NOW | RTLD_LOCAL);
+  if (!handle) {
+    ml_loge ("Failed to load the custom-op library %s: %s", op_lib, dlerror ());
+    return nullptr;
+  }
+
+  registerer = reinterpret_cast<void (*) (tflite::MutableOpResolver *)> (
+      dlsym (handle, name));
+  if (!registerer) {
+    ml_loge ("The custom-op library %s has no registerer %s.", op_lib, name);
+    dlclose (handle);
+    return nullptr;
+  }
+
+  registerer (&resolver);
+  return handle;
+}
+
+/**
  * @brief cache input and output tensor ptr before invoke
  * @return 0 on success. -errno on failure.
  */
@@ -1121,7 +1217,7 @@ TFLiteCore::init (tflite_option_s *option)
   setAccelerator (option->accelerator, option->delegate);
   g_message ("accl = %s", get_accl_hw_str (accelerator));
 
-  if ((err = loadModel ())) {
+  if ((err = loadModel (option->custom_op_lib_path, option->custom_op_registerer))) {
     ml_loge ("Failed to load model (TensorFlow-lite interpreter->loadModel() has returned %d. Please check if the model, '%s', is accessible and compatible with the given TensorFlow-lite instance. For example, this TensorFlow-lite's version might not support the given model.\n",
         err, option->model_file);
     return -1;
@@ -1144,16 +1240,18 @@ TFLiteCore::init (tflite_option_s *option)
 /**
  * @brief	load the tflite model
  * @note	the model will be loaded
+ * @param op_lib the custom-op library to register the ops of, or nullptr
+ * @param op_registerer the registerer in op_lib, or nullptr for the default
  * @return 0 if OK. non-zero if error.
  */
 int
-TFLiteCore::loadModel ()
+TFLiteCore::loadModel (const char *op_lib, const char *op_registerer)
 {
   int err;
 
   g_mutex_lock (&interpreter_lock);
   interpreter->lock ();
-  err = interpreter->loadModel (num_threads, delegate);
+  err = interpreter->loadModel (num_threads, delegate, op_lib, op_registerer);
   interpreter->unlock ();
   g_mutex_unlock (&interpreter_lock);
 
@@ -1318,21 +1416,32 @@ TFLiteCore::reloadModel (const char *_model_path)
 
   TFLiteInterpreter *interpreter_temp = interpreter;
   TFLiteInterpreter *interpreter_sub = new TFLiteInterpreter ();
-  const char *_ext_delegate_path;
+  const char *_ext_delegate_path, *_custom_op_lib_path, *_custom_op_registerer;
+  gchar *op_lib, *op_registerer;
   GHashTable *_ext_delegate_kv;
   int ret = -EINVAL;
+  int err;
 
   interpreter_sub->setModelPath (_model_path);
   g_mutex_lock (&interpreter_lock);
   interpreter->getExtDelegate (&_ext_delegate_path, &_ext_delegate_kv);
   interpreter_sub->setExtDelegate (_ext_delegate_path, _ext_delegate_kv);
+  /* a filter sharing the interpreter may replace these strings while it holds the interpreter */
+  interpreter->lock ();
+  interpreter->getCustomOp (&_custom_op_lib_path, &_custom_op_registerer);
+  op_lib = g_strdup (_custom_op_lib_path);
+  op_registerer = g_strdup (_custom_op_registerer);
+  interpreter->unlock ();
   g_mutex_unlock (&interpreter_lock);
 
   /**
    * load a model into sub interpreter. This loading overhead is independent
    * with main one's activities.
    */
-  if (interpreter_sub->loadModel (num_threads, delegate) != 0) {
+  err = interpreter_sub->loadModel (num_threads, delegate, op_lib, op_registerer);
+  g_free (op_lib);
+  g_free (op_registerer);
+  if (err != 0) {
     ml_loge ("Failed to load model %s\n", _model_path);
     goto error;
   }
@@ -1425,10 +1534,15 @@ TFLiteCore::cacheInOutTensorPtr ()
 
 /**
  * @brief Internal function to get the option for tf-lite model.
+ * @return 0 if OK. Non-zero if the model or a custom option is invalid.
+ *         The strings and the table the option holds are filled either way
+ *         and have to be freed by the caller.
  */
 static int
 tflite_parseCustomOption (const GstTensorFilterProperties *prop, tflite_option_s *option)
 {
+  int ret = 0;
+
   if (prop->num_models != 1 || prop->model_files[0] == NULL)
     return -1;
 
@@ -1441,6 +1555,8 @@ tflite_parseCustomOption (const GstTensorFilterProperties *prop, tflite_option_s
   option->ext_delegate_kv_table = nullptr;
   option->qnn_backend_type = QNN_BACKEND_UNDEFINED;
   option->qnn_performance_mode = QNN_PERFMODE_Default;
+  option->custom_op_lib_path = nullptr;
+  option->custom_op_registerer = nullptr;
 
   if (prop->custom_properties) {
     gchar **strv;
@@ -1518,8 +1634,27 @@ tflite_parseCustomOption (const GstTensorFilterProperties *prop, tflite_option_s
           else
             ml_logw ("Unknown option for QNN perf mode: %s. Please set one of { \"default\", \"highperformance\", \"powersaver\" }",
                 pair[1]);
+        } else if (g_ascii_strcasecmp (pair[0], "CustomOp") == 0) {
+          if (option->custom_op_lib_path)
+            ml_logw ("CustomOp is given again: %s replaces %s.", pair[1],
+                option->custom_op_lib_path);
+          g_free (option->custom_op_lib_path);
+          option->custom_op_lib_path = g_strdup (pair[1]);
+        } else if (g_ascii_strcasecmp (pair[0], "CustomOpRegisterer") == 0) {
+          if (option->custom_op_registerer)
+            ml_logw ("CustomOpRegisterer is given again: %s replaces %s.",
+                pair[1], option->custom_op_registerer);
+          g_free (option->custom_op_registerer);
+          option->custom_op_registerer = g_strdup (pair[1]);
         } else {
           ml_logw ("Unknown option (%s).", strv[i]);
+        }
+      } else if (pair[0]) {
+        g_strstrip (pair[0]);
+        if (g_ascii_strcasecmp (pair[0], "CustomOp") == 0
+            || g_ascii_strcasecmp (pair[0], "CustomOpRegisterer") == 0) {
+          ml_loge ("The custom option %s needs a value (%s:<value>).", pair[0], pair[0]);
+          ret = -EINVAL;
         }
       }
 
@@ -1529,12 +1664,26 @@ tflite_parseCustomOption (const GstTensorFilterProperties *prop, tflite_option_s
     g_strfreev (strv);
   }
 
+  if (option->custom_op_lib_path && option->custom_op_lib_path[0] == '\0') {
+    ml_loge ("CustomOp needs the path of a custom-op library.");
+    ret = -EINVAL;
+  }
+  if (option->custom_op_registerer) {
+    if (option->custom_op_registerer[0] == '\0') {
+      ml_loge ("CustomOpRegisterer needs the name of a registerer function.");
+      ret = -EINVAL;
+    } else if (!option->custom_op_lib_path) {
+      ml_loge ("CustomOpRegisterer needs CustomOp, the library to find the registerer in.");
+      ret = -EINVAL;
+    }
+  }
+
   if (option->delegate == TFLITE_DELEGATE_EXTERNAL && option->ext_delegate_path == NULL) {
     ml_logw ("No shared lib for external delegate.");
     option->delegate = TFLITE_DELEGATE_NONE;
   }
 
-  return 0;
+  return ret;
 }
 
 #define tryRecovery(failedAt, status, location, exp) \
@@ -1701,15 +1850,20 @@ tflite_subplugin::configure_instance (const GstTensorFilterProperties *prop)
 #if TFLITE_VERSION_MAJOR < 2
   ml_logw ("tensor_filter of TensorFlow Lite version 1.X is deprecated. Please use of TF Lite 2.X");
 #endif
-  if (tflite_parseCustomOption (prop, &option) != 0)
-    throw std::invalid_argument ("Failed to parse options to initialize tensorflow-lite model.");
-
-  core = new TFLiteCore (prop);
-  err = core->init (&option);
+  err = tflite_parseCustomOption (prop, &option);
+  if (err == 0) {
+    core = new TFLiteCore (prop);
+    err = core->init (&option);
+  }
 
   g_free ((gpointer) option.ext_delegate_path);
   if (option.ext_delegate_kv_table)
     g_hash_table_unref (option.ext_delegate_kv_table);
+  g_free (option.custom_op_lib_path);
+  g_free (option.custom_op_registerer);
+
+  if (!core)
+    throw std::invalid_argument ("Failed to parse options to initialize tensorflow-lite model.");
 
   if (err != 0) {
     delete core;
@@ -1816,6 +1970,10 @@ tflite_subplugin::init_filter_tflite ()
       "ExtDelegateLib", "Path to external delegate shared library", "ExtDelegateKeyVal",
       "key/values pairs optional parameters for delegate."
       " Format ExtDelegateKeyVal=key1#value1;key2#value2...",
+      "CustomOp", "Path to a shared library registering the custom ops the model uses",
+      "CustomOpRegisterer",
+      "Function in the CustomOp library registering the custom ops."
+      " Default: " TFLITE_CUSTOM_OP_REGISTERER,
       NULL);
 }
 

@@ -144,7 +144,8 @@ Parsing rules:
 - If a key appears twice, the later valid value wins (`ExtDelegateKeyVal`
   entries are merged, and the later value of a repeated key wins).
 - An entry with an unknown key is ignored with the warning
-  `Unknown option (...)`, and an entry without `:` is ignored silently.
+  `Unknown option (...)`, and an entry without `:` is ignored silently,
+  except that a bare `CustomOp` or `CustomOpRegisterer` fails the open.
 
 The same string is passed as the `custom` option of the ML API (see below).
 
