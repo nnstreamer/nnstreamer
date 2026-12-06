@@ -43,6 +43,8 @@ LibTorch ships no pkg-config file. Unpack a LibTorch release, write a ```torch.p
 - subplugin name: 'tensorflow1-lite'
 - subplugin name: 'tensorflow2-lite'
 
+To run a model on a GPU, NNAPI, XNNPACK, an external delegate library or the QNN delegate, see [TensorFlow Lite delegates](../../../Documentation/how-to-use-tflite-delegates.md): the ```accelerator``` and ```custom``` values, the build conditions, the fallback behavior, and examples with gst-launch and the ML API.
+
 The former ```tensorflow2-lite-custom``` subplugin, which used a custom tensorflow-lite binary, is removed (#4268); use ```tensorflow2-lite``` instead. Its meson option ```tflite2-custom-support``` is kept only so that existing build scripts passing it keep configuring. The option selects nothing, and ```-Dtflite2-custom-support=enabled``` is rejected at ```meson setup```. The option itself will be removed later (#4978), so drop it from build scripts.
 
 ### LiteRT

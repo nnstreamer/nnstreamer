@@ -156,7 +156,7 @@ A conf file `mobilenet.conf` should be something like this:
 
 - `"model" : "mobilenet_v3_small.tflite"` means this conf file uses the specified model.
 - `"framework" : "tensorflow-lite"` means this model should be invoked by TFLite.
-- `"custom" : "Delegate:XNNPACK,NumThreads:2"` sets custom options to the model.
+- `"custom" : "Delegate:XNNPACK,NumThreads:2"` sets custom options to the model. See [TensorFlow Lite delegates](how-to-use-tflite-delegates.md) for the other delegates (GPU, NNAPI, external, QNN) and options.
 - `"input_info"` and `"output_info"` are used to specify input and output tensor information. This can be omitted.
 - `"information"` defines other information using this ml-service. Here label file path is specified.
 
