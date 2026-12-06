@@ -14,6 +14,7 @@
 #include <glib.h>
 #include <glib/gstdio.h>
 #include <gst/app/gstappsrc.h>
+#include <gst/check/gstharness.h>
 #include <gst/gst.h>
 #include <thread>
 #ifdef __GLIBC__
@@ -57,6 +58,9 @@ _GetModelFilePath (gchar **model_file, int option)
       break;
     case 4:
       model_name = "add.tflite";
+      break;
+    case 5:
+      model_name = "custom_op_affine.tflite";
       break;
     default:
       break;
@@ -1678,6 +1682,480 @@ TEST (nnstreamerFilterTensorFlow2Lite, acceleratorReadBack)
   }
 
   g_free (model_file);
+}
+
+#define CUSTOM_OP_LIB "libnnstreamer_unittest_tflite_custom_op.so"
+
+#if !defined(__TIZEN__) && !defined(__ANDROID__)
+/**
+ * @brief Count the critical messages containing the needle.
+ */
+typedef struct {
+  const gchar *needle; /**< substring to look for */
+  guint matched; /**< the number of messages containing the needle */
+} log_capture_s;
+
+/**
+ * @brief Log handler counting the messages containing the needle.
+ */
+static void
+_CaptureLog (const gchar *log_domain, GLogLevelFlags log_level,
+    const gchar *message, gpointer user_data)
+{
+  log_capture_s *capture = (log_capture_s *) user_data;
+
+  UNUSED (log_domain);
+  UNUSED (log_level);
+  if (message && strstr (message, capture->needle))
+    capture->matched++;
+}
+#endif
+
+/**
+ * @brief Fixture for the custom ops registered with the CustomOp option.
+ * @details The model custom_op_affine.tflite is one custom op, NnsTestAffine,
+ *          which only the test library CUSTOM_OP_LIB provides.
+ */
+class nnstreamerFilterTensorFlow2LiteCustomOp : public ::testing::Test
+{
+  protected:
+  const GstTensorFilterFramework *sp;
+  GstTensorFilterProperties prop;
+  const gchar *model_files[2];
+  gchar *model_file;
+  gchar *lib_path;
+  gchar *custom;
+  void *data;
+
+  /**
+   * @brief Find the sub-plugin, the custom-op library and the model.
+   */
+  void SetUp () override
+  {
+    const gchar *build_root = g_getenv ("NNSTREAMER_BUILD_ROOT_PATH");
+
+    data = NULL;
+    model_file = NULL;
+    custom = NULL;
+    lib_path = NULL;
+
+    if (build_root)
+      lib_path = g_build_filename (build_root, "tests", CUSTOM_OP_LIB, NULL);
+
+    if (!lib_path || !g_file_test (lib_path, G_FILE_TEST_EXISTS)) {
+      gchar *exe = g_file_read_link ("/proc/self/exe", NULL);
+      gchar *dir = exe ? g_path_get_dirname (exe) : g_get_current_dir ();
+
+      g_free (lib_path);
+      lib_path = g_build_filename (dir, CUSTOM_OP_LIB, NULL);
+      g_free (dir);
+      g_free (exe);
+    }
+
+    sp = nnstreamer_filter_find ("tensorflow2-lite");
+    ASSERT_TRUE (sp != NULL);
+    ASSERT_TRUE (g_file_test (lib_path, G_FILE_TEST_EXISTS)) << lib_path;
+    ASSERT_TRUE (_GetModelFilePath (&model_file, 5));
+
+    model_files[0] = model_file;
+    model_files[1] = NULL;
+    memset (&prop, 0, sizeof (prop));
+    prop.fwname = "tensorflow2-lite";
+    prop.model_files = model_files;
+    prop.num_models = 1;
+  }
+
+  /**
+   * @brief Close the sub-plugin if a case left it open.
+   */
+  void TearDown () override
+  {
+    if (sp && data)
+      sp->close (&prop, &data);
+    g_free (custom);
+    g_free (model_file);
+    g_free (lib_path);
+  }
+
+  /**
+   * @brief Set the custom option of the filter.
+   */
+  void setCustom (gchar *custom_prop)
+  {
+    g_free (custom);
+    custom = custom_prop;
+    prop.custom_properties = custom;
+  }
+
+  /**
+   * @brief Check that the filter opens with the custom option and close it.
+   * @note GstHarness aborts the process on a filter that cannot open, so the
+   *       pipeline cases check this first to fail on their own.
+   */
+  void expectOpens (gchar *custom_prop)
+  {
+    setCustom (custom_prop);
+    EXPECT_EQ (sp->open (&prop, &data), 0) << custom;
+    if (data) {
+      sp->close (&prop, &data);
+      data = NULL;
+    }
+  }
+
+  /**
+   * @brief Invoke the opened model with {1, 2, 3, 4} and compare the output.
+   */
+  void expectOutput (const float expected[4])
+  {
+    GstTensorMemory input[NNS_TENSOR_SIZE_LIMIT] = {};
+    GstTensorMemory output[NNS_TENSOR_SIZE_LIMIT] = {};
+    float in[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
+    float out[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    GstTensorsInfo in_info, out_info;
+
+    gst_tensors_info_init (&in_info);
+    gst_tensors_info_init (&out_info);
+    EXPECT_EQ (sp->getModelInfo (sp, &prop, data, GET_IN_OUT_INFO, &in_info, &out_info), 0);
+    EXPECT_EQ (in_info.num_tensors, 1U);
+    EXPECT_EQ (out_info.num_tensors, 1U);
+    EXPECT_EQ (gst_tensors_info_get_size (&in_info, 0), sizeof (in));
+    EXPECT_EQ (gst_tensors_info_get_size (&out_info, 0), sizeof (out));
+    gst_tensors_info_free (&in_info);
+    gst_tensors_info_free (&out_info);
+
+    input[0].data = in;
+    input[0].size = sizeof (in);
+    output[0].data = out;
+    output[0].size = sizeof (out);
+    EXPECT_EQ (sp->invoke (sp, &prop, data, input, output), 0);
+    for (int i = 0; i < 4; i++)
+      EXPECT_FLOAT_EQ (out[i], expected[i]) << "element " << i;
+  }
+
+  /**
+   * @brief Opening with the custom option must fail with the given reason.
+   * @note The reason is checked where ml_loge () goes to the GLib log.
+   */
+  void expectOpenFails (gchar *custom_prop, const gchar *reason)
+  {
+    setCustom (custom_prop);
+#if !defined(__TIZEN__) && !defined(__ANDROID__)
+    log_capture_s capture = { reason, 0U };
+    GLogLevelFlags fatal_mask = g_log_set_always_fatal ((GLogLevelFlags) G_LOG_FATAL_MASK);
+    guint handler = g_log_set_handler (NULL,
+        (GLogLevelFlags) (G_LOG_LEVEL_CRITICAL | G_LOG_FLAG_FATAL | G_LOG_FLAG_RECURSION),
+        _CaptureLog, &capture);
+
+    /* the handler has to see what ml_loge () logs */
+    g_log (NULL, G_LOG_LEVEL_CRITICAL, "probe: %s", reason);
+    EXPECT_EQ (capture.matched, 1U);
+    capture.matched = 0U;
+#else
+    UNUSED (reason);
+#endif
+
+    EXPECT_NE (sp->open (&prop, &data), 0) << (custom ? custom : "(no custom option)");
+    EXPECT_TRUE (data == NULL);
+    if (data) {
+      sp->close (&prop, &data);
+      data = NULL;
+    }
+
+#if !defined(__TIZEN__) && !defined(__ANDROID__)
+    g_log_remove_handler (NULL, handler);
+    g_log_set_always_fatal (fatal_mask);
+    EXPECT_GE (capture.matched, 1U) << (custom ? custom : "(no custom option)")
+                                    << " did not fail with: " << reason;
+#endif
+  }
+};
+
+/**
+ * @brief CustomOp registers the ops of the library with its default registerer.
+ */
+TEST_F (nnstreamerFilterTensorFlow2LiteCustomOp, registerDefault)
+{
+  const float expected[4] = { 3.0f, 5.0f, 7.0f, 9.0f };
+  void *handle;
+
+  setCustom (g_strdup_printf ("CustomOp:%s", lib_path));
+  ASSERT_EQ (sp->open (&prop, &data), 0);
+  expectOutput (expected);
+
+  /* the interpreter runs the kernels of the library, which must stay loaded */
+  handle = dlopen (lib_path, RTLD_NOW | RTLD_NOLOAD);
+  EXPECT_TRUE (handle != NULL);
+  if (handle)
+    dlclose (handle);
+}
+
+/**
+ * @brief CustomOpRegisterer selects another registerer of the library.
+ */
+TEST_F (nnstreamerFilterTensorFlow2LiteCustomOp, registerNamed)
+{
+  const float expected[4] = { 10.0f, 20.0f, 30.0f, 40.0f };
+
+  setCustom (g_strdup_printf (
+      "CustomOp:%s,CustomOpRegisterer:nns_tflite_test_register_times_ten", lib_path));
+  ASSERT_EQ (sp->open (&prop, &data), 0);
+  expectOutput (expected);
+}
+
+/**
+ * @brief The last CustomOp given is the library loaded.
+ */
+TEST_F (nnstreamerFilterTensorFlow2LiteCustomOp, libGivenTwice)
+{
+  const float expected[4] = { 3.0f, 5.0f, 7.0f, 9.0f };
+
+  setCustom (g_strdup_printf ("CustomOp:/nonexistent/libops.so,CustomOp:%s", lib_path));
+  ASSERT_EQ (sp->open (&prop, &data), 0);
+  expectOutput (expected);
+}
+
+/**
+ * @brief A reloaded model gets the custom ops, too.
+ */
+TEST_F (nnstreamerFilterTensorFlow2LiteCustomOp, reloadModel)
+{
+  const float expected[4] = { 10.0f, 20.0f, 30.0f, 40.0f };
+
+  setCustom (g_strdup_printf (
+      "CustomOp:%s,CustomOpRegisterer:nns_tflite_test_register_times_ten", lib_path));
+  ASSERT_EQ (sp->open (&prop, &data), 0);
+  EXPECT_EQ (_ReloadModel (sp, &prop, data), 0);
+  expectOutput (expected);
+}
+
+/**
+ * @brief Push {1, 2, 3, 4} into the harness and compare the output.
+ */
+static void
+_PushAffineBuffer (GstHarness *h, const float expected[4])
+{
+  GstBuffer *in_buf, *out_buf;
+  GstMapInfo map;
+
+  in_buf = gst_harness_create_buffer (h, 4 * sizeof (float));
+  if (gst_buffer_map (in_buf, &map, GST_MAP_WRITE)) {
+    for (int i = 0; i < 4; i++)
+      ((float *) map.data)[i] = (float) (i + 1);
+    gst_buffer_unmap (in_buf, &map);
+  } else {
+    ADD_FAILURE () << "Cannot map the input buffer";
+  }
+
+  EXPECT_EQ (gst_harness_push (h, in_buf), GST_FLOW_OK);
+  out_buf = gst_harness_try_pull (h);
+  EXPECT_TRUE (out_buf != NULL);
+  if (out_buf) {
+    EXPECT_TRUE (gst_buffer_map (out_buf, &map, GST_MAP_READ));
+    EXPECT_EQ (map.size, 4 * sizeof (float));
+    for (gsize i = 0; i < 4 && i < map.size / sizeof (float); i++)
+      EXPECT_FLOAT_EQ (((float *) map.data)[i], expected[i]) << "element " << i;
+    gst_buffer_unmap (out_buf, &map);
+    gst_buffer_unref (out_buf);
+  }
+}
+
+/**
+ * @brief Push {1, 2, 3, 4} through the pipeline and compare its output.
+ */
+static void
+_PushAffineInput (const gchar *pipeline, const float expected[4])
+{
+  GstHarness *h;
+
+  h = gst_harness_new_parse (pipeline);
+  ASSERT_TRUE (h != NULL);
+
+  gst_harness_set_src_caps_str (h, "other/tensors,num_tensors=1,format=static,"
+                                   "types=float32,dimensions=(string)4:1,framerate=0/1");
+  _PushAffineBuffer (h, expected);
+  gst_harness_teardown (h);
+}
+
+/**
+ * @brief The option names are case-insensitive, as in custom=customop:./libops.so.
+ */
+TEST_F (nnstreamerFilterTensorFlow2LiteCustomOp, pipeline)
+{
+  const float expected[4] = { 3.0f, 5.0f, 7.0f, 9.0f };
+  gchar *pipeline;
+
+  expectOpens (g_strdup_printf ("customop:%s", lib_path));
+  if (HasFailure ())
+    return;
+
+  pipeline = g_strdup_printf ("tensor_filter framework=tensorflow2-lite model=\"%s\" custom=customop:%s",
+      model_file, lib_path);
+  _PushAffineInput (pipeline, expected);
+  g_free (pipeline);
+}
+
+/**
+ * @brief Filters sharing a model run it with the custom ops of the filter
+ *        opened last, which loads the shared interpreter again: y = 10 (10x).
+ */
+TEST_F (nnstreamerFilterTensorFlow2LiteCustomOp, sharedKeyPipeline)
+{
+  const float expected[4] = { 100.0f, 200.0f, 300.0f, 400.0f };
+  gchar *pipeline;
+
+  expectOpens (g_strdup_printf ("CustomOp:%s", lib_path));
+  expectOpens (g_strdup_printf (
+      "CustomOp:%s,CustomOpRegisterer:nns_tflite_test_register_times_ten", lib_path));
+  if (HasFailure ())
+    return;
+
+  pipeline = g_strdup_printf ("tensor_filter framework=tensorflow2-lite model=\"%s\" custom=CustomOp:%s "
+                              "shared-tensor-filter-key=custom_op_key ! "
+                              "tensor_filter framework=tensorflow2-lite model=\"%s\" "
+                              "custom=CustomOp:%s,CustomOpRegisterer:nns_tflite_test_register_times_ten "
+                              "shared-tensor-filter-key=custom_op_key",
+      model_file, lib_path, model_file, lib_path);
+  _PushAffineInput (pipeline, expected);
+  g_free (pipeline);
+}
+
+/**
+ * @brief A filter failing to register custom ops on a shared model leaves the
+ *        interpreter the other filters run, and its options, untouched.
+ */
+TEST_F (nnstreamerFilterTensorFlow2LiteCustomOp, sharedKeyFailedReopen_n)
+{
+  const float expected[4] = { 3.0f, 5.0f, 7.0f, 9.0f };
+  GstHarness *h;
+  GstElement *failing, *filter;
+  gchar *desc;
+
+  expectOpens (g_strdup_printf ("CustomOp:%s", lib_path));
+  if (HasFailure ())
+    return;
+
+  desc = g_strdup_printf ("tensor_filter framework=tensorflow2-lite model=\"%s\" is-updatable=true "
+                          "custom=CustomOp:%s shared-tensor-filter-key=custom_op_fail_key",
+      model_file, lib_path);
+  h = gst_harness_new_parse (desc);
+  g_free (desc);
+  ASSERT_TRUE (h != NULL);
+  gst_harness_set_src_caps_str (h, "other/tensors,num_tensors=1,format=static,"
+                                   "types=float32,dimensions=(string)4:1,framerate=0/1");
+
+  desc = g_strdup_printf ("fakesrc num-buffers=0 ! tensor_filter framework=tensorflow2-lite "
+                          "model=\"%s\" custom=CustomOp:%s,CustomOpRegisterer:no_such_registerer "
+                          "shared-tensor-filter-key=custom_op_fail_key ! fakesink",
+      model_file, lib_path);
+  failing = gst_parse_launch (desc, NULL);
+  g_free (desc);
+  EXPECT_TRUE (failing != NULL);
+  if (failing) {
+    GstBus *bus = gst_element_get_bus (failing);
+
+    EXPECT_EQ (gst_element_set_state (failing, GST_STATE_PAUSED), GST_STATE_CHANGE_FAILURE);
+    gst_element_set_state (failing, GST_STATE_NULL);
+    /* drop the messages referring to the pipeline, which would keep it alive */
+    gst_bus_set_flushing (bus, TRUE);
+    gst_object_unref (bus);
+    gst_object_unref (failing);
+  }
+
+  _PushAffineBuffer (h, expected);
+
+  /* the failed filter must not leave its options for the next reload */
+  filter = gst_harness_find_element (h, "tensor_filter");
+  EXPECT_TRUE (filter != NULL);
+  if (filter) {
+#if !defined(__TIZEN__) && !defined(__ANDROID__)
+    log_capture_s capture = { "Fail to reload model", 0U };
+    GLogLevelFlags fatal_mask = g_log_set_always_fatal ((GLogLevelFlags) G_LOG_FATAL_MASK);
+    guint handler = g_log_set_handler (NULL,
+        (GLogLevelFlags) (G_LOG_LEVEL_CRITICAL | G_LOG_FLAG_FATAL | G_LOG_FLAG_RECURSION),
+        _CaptureLog, &capture);
+
+    g_log (NULL, G_LOG_LEVEL_CRITICAL, "probe: %s", capture.needle);
+    EXPECT_EQ (capture.matched, 1U);
+    capture.matched = 0U;
+#endif
+    g_object_set (filter, "model", model_file, NULL);
+#if !defined(__TIZEN__) && !defined(__ANDROID__)
+    g_log_remove_handler (NULL, handler);
+    g_log_set_always_fatal (fatal_mask);
+    EXPECT_EQ (capture.matched, 0U);
+#endif
+    gst_object_unref (filter);
+  }
+
+  _PushAffineBuffer (h, expected);
+  gst_harness_teardown (h);
+}
+
+/**
+ * @brief The model does not load without the library providing its custom op.
+ */
+TEST_F (nnstreamerFilterTensorFlow2LiteCustomOp, notRegistered_n)
+{
+  expectOpenFails (NULL, "Failed to allocate tensors");
+}
+
+/**
+ * @brief A CustomOp library that cannot be loaded fails the open.
+ * @note The model needs no custom op, so only the option fails the open.
+ */
+TEST_F (nnstreamerFilterTensorFlow2LiteCustomOp, missingLib_n)
+{
+  g_free (model_file);
+  ASSERT_TRUE (_GetModelFilePath (&model_file, 4));
+  model_files[0] = model_file;
+
+  ASSERT_EQ (sp->open (&prop, &data), 0);
+  sp->close (&prop, &data);
+  data = NULL;
+
+  expectOpenFails (g_strdup ("CustomOp:/nonexistent/libops.so"),
+      "Failed to load the custom-op library");
+}
+
+/**
+ * @brief A CustomOp library without the registerer fails the open.
+ */
+TEST_F (nnstreamerFilterTensorFlow2LiteCustomOp, missingRegisterer_n)
+{
+  gchar *lib_dir = g_path_get_dirname (lib_path);
+  gchar *other_lib = g_build_filename (lib_dir, LIFETIME_DELEGATE_LIB, NULL);
+
+  g_free (model_file);
+  ASSERT_TRUE (_GetModelFilePath (&model_file, 4));
+  model_files[0] = model_file;
+
+  expectOpenFails (g_strdup_printf ("CustomOp:%s,CustomOpRegisterer:no_such_registerer", lib_path),
+      "has no registerer no_such_registerer");
+  /* a library that exports no registerer of the default name */
+  expectOpenFails (g_strdup_printf ("CustomOp:%s", other_lib),
+      "has no registerer nnstreamer_tflite_register_custom_ops");
+
+  g_free (other_lib);
+  g_free (lib_dir);
+}
+
+/**
+ * @brief A CustomOp or CustomOpRegisterer without a usable value fails the open.
+ */
+TEST_F (nnstreamerFilterTensorFlow2LiteCustomOp, malformedOption_n)
+{
+  g_free (model_file);
+  ASSERT_TRUE (_GetModelFilePath (&model_file, 4));
+  model_files[0] = model_file;
+
+  expectOpenFails (g_strdup ("CustomOp:"), "CustomOp needs the path");
+  expectOpenFails (g_strdup (" CustomOp : "), "CustomOp needs the path");
+  expectOpenFails (g_strdup ("CustomOp"), "needs a value");
+  expectOpenFails (g_strdup ("NumThreads:1, customopregisterer "), "needs a value");
+  expectOpenFails (g_strdup_printf ("CustomOp:%s,CustomOpRegisterer:", lib_path),
+      "CustomOpRegisterer needs the name");
+  expectOpenFails (g_strdup ("CustomOpRegisterer:nns_tflite_test_register_times_ten"),
+      "CustomOpRegisterer needs CustomOp");
 }
 
 /**
