@@ -1488,6 +1488,12 @@ gst_tensor_get_format_string (tensor_format format)
 #define GST_TENSOR_META_IS_V1(v) (GST_TENSOR_META_VERSION_VALID(v) && (((v) & 0x00FFF000) == (GST_TENSOR_META_MAKE_VERSION(1,0) & 0x00FFF000)))
 
 /**
+ * @brief The size of the meta header fields every format has.
+ *        The format-specific fields follow them.
+ */
+#define GST_TENSOR_META_COMMON_SIZE (G_STRUCT_OFFSET (GstTensorMetaInfo, sparse_info))
+
+/**
  * @brief Macro to check the meta is valid.
  */
 #define GST_TENSOR_META_IS_VALID(m) ((m) && GST_TENSOR_META_MAGIC_VALID ((m)->magic) && GST_TENSOR_META_VERSION_VALID ((m)->version))
@@ -1687,7 +1693,10 @@ gst_tensor_meta_info_update_header (GstTensorMetaInfo * meta, gpointer header)
 gboolean
 gst_tensor_meta_info_parse_header (GstTensorMetaInfo * meta, gpointer header)
 {
-  uint32_t val[21];
+  uint32_t val[GST_TENSOR_META_COMMON_SIZE / sizeof (uint32_t)];
+
+  /* The word indices used below are those of the version 1 header. */
+  G_STATIC_ASSERT (G_N_ELEMENTS (val) == 21);
 
   g_return_val_if_fail (header != NULL, FALSE);
   g_return_val_if_fail (meta != NULL, FALSE);
@@ -1706,7 +1715,8 @@ gst_tensor_meta_info_parse_header (GstTensorMetaInfo * meta, gpointer header)
 
   switch ((tensor_format) meta->format) {
     case _NNS_TENSOR_FORMAT_SPARSE:
-      memcpy (&meta->sparse_info.nnz, (guint8 *) header + sizeof (val),
+      memcpy (&meta->sparse_info.nnz,
+          (guint8 *) header + GST_TENSOR_META_COMMON_SIZE,
           sizeof (meta->sparse_info.nnz));
       break;
     default:
