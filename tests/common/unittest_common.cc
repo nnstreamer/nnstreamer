@@ -2685,6 +2685,50 @@ TEST (commonMetaInfo, parseHeaderMinorVersion)
 }
 
 /**
+ * @brief Test for tensor meta info (each field comes from its fixed word of a version 1 header).
+ * @details The words are written by position, not through GstTensorMetaInfo,
+ *          so a change of the structure cannot move the wire format unnoticed.
+ */
+TEST (commonMetaInfo, parseHeaderWireLayout)
+{
+  uint32_t header[32] = { 0 };
+  GstTensorMetaInfo meta;
+  guint i;
+
+  gst_tensor_meta_info_init (&meta);
+  ASSERT_EQ (gst_tensor_meta_info_get_header_size (&meta), sizeof (header));
+
+  header[0] = meta.magic;
+  header[1] = meta.version;
+  header[2] = _NNS_INT16;
+  for (i = 0; i < NNS_TENSOR_RANK_LIMIT; i++)
+    header[3 + i] = 1;
+  header[3] = 3;
+  header[5] = 2;
+  header[18] = 5;
+  header[19] = _NNS_TENSOR_FORMAT_SPARSE;
+  header[20] = _NNS_OCTET;
+  header[21] = 7;
+  header[22] = 9;
+
+  ASSERT_TRUE (gst_tensor_meta_info_parse_header (&meta, header));
+  EXPECT_EQ (meta.type, (uint32_t) _NNS_INT16);
+  for (i = 0; i < NNS_TENSOR_RANK_LIMIT; i++) {
+    SCOPED_TRACE (i);
+    EXPECT_EQ (meta.dimension[i], header[3 + i]);
+  }
+  EXPECT_EQ (meta.format, (uint32_t) _NNS_TENSOR_FORMAT_SPARSE);
+  EXPECT_EQ (meta.media_type, (uint32_t) _NNS_OCTET);
+  EXPECT_EQ (meta.sparse_info.nnz, 7U);
+
+  /* The other formats do not take word 21. */
+  header[19] = _NNS_TENSOR_FORMAT_FLEXIBLE;
+  ASSERT_TRUE (gst_tensor_meta_info_parse_header (&meta, header));
+  EXPECT_EQ (meta.format, (uint32_t) _NNS_TENSOR_FORMAT_FLEXIBLE);
+  EXPECT_EQ (meta.sparse_info.nnz, 0U);
+}
+
+/**
  * @brief Exercise wire headers at each non-word-aligned byte offset.
  */
 class MetaHeaderAlignment : public ::testing::TestWithParam<guint>
