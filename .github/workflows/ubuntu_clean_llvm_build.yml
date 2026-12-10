@@ -68,7 +68,14 @@ jobs:
       contents: read
     steps:
     - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    - name: Check if rebuild required
+      uses: ./.github/actions/check-rebuild
+      with:
+        mode: rebuild
     - name: Run the reserved-size regression on a 32-bit ABI
+      if: env.rebuild == '1'
       run: |
         docker run --rm --platform linux/386 -v "$PWD:/src" -w /src i386/debian:bookworm-slim sh -euxc '
           apt-get update
