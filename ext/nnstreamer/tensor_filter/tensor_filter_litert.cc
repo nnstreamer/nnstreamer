@@ -30,12 +30,11 @@
  *  - Signature:<key>
  *      Select the model signature to run by its key string.
  *      Default: the first signature (index 0).
+ *  - ZeroCopyInput:true|false
+ *      Whether a large aligned input may be read in place instead of being
+ *      copied. Off by default: an input may be memory that is slow to read
+ *      repeatedly, such as an uncached camera buffer. Default: false.
  *
- * @todo Zero-copy the input side too. Outputs already skip the copy when
- *       LiteRT accepts the caller's memory, but inputs cannot: tensor_filter
- *       maps them GST_MAP_READ and the memory may be shared with another
- *       branch, so it would take a mapping change in the element plus a
- *       statement from upstream that a run never writes to an input.
  * @todo Let a dynamic invoke change the input rank, not just the extent of a
  *       dimension the model already declared dynamic. LiteRT's strict resize
  *       is what bounds this: it rejects a shape the signature does not admit.
@@ -54,6 +53,7 @@
 #include <vector>
 
 #include <glib.h>
+#include <unistd.h>
 
 #include <nnstreamer_cppplugin_api_filter.hh>
 #include <nnstreamer_log.h>
@@ -141,7 +141,10 @@ LiteRtEnvironment litert_env = nullptr;
 unsigned int litert_env_refs = 0;
 
 /**
- * @brief Output size from which wrapping the caller's memory beats copying it.
+ * @brief Tensor size from which wrapping the caller's memory beats copying it.
+ *
+ * Measured on outputs; an input pays the same lock and memcpy in the other
+ * direction, so one floor serves both.
  *
  * Wrapping is not free: creating and destroying a tensor buffer around caller
  * memory measured 1.3-2.4 us on x86_64, against 0.06-0.28 us to lock, copy and
@@ -166,6 +169,35 @@ inline bool
 isHostMemoryAligned (const void *data)
 {
   return (reinterpret_cast<uintptr_t> (data) % LITERT_HOST_MEMORY_BUFFER_ALIGNMENT) == 0;
+}
+
+/**
+ * @brief Bytes past a tensor's end that a CPU run may read.
+ *
+ * XNNPACK's XNN_EXTRA_BYTES: its kernels may load up to this much past the
+ * end of a tensor they read, and LiteRT's own host buffers are allocated that
+ * much larger for it (litert/runtime/tensor_buffer.cc). Caller memory carries
+ * no such tail, and a uint8 conv over an input ending right before an
+ * unmapped page faults. The same holds for an output another op reads.
+ */
+constexpr size_t litert_read_tail_bytes = 16;
+
+/**
+ * @brief Whether reading litert_read_tail_bytes past the end stays in the
+ * page of the last byte, so the over-read cannot page-fault. It still reads
+ * past the caller's allocation: memcheck reports that, and an MTE-tagged
+ * heap may trap it.
+ */
+inline bool
+hasReadableTail (const void *data, size_t size)
+{
+  static const long page = sysconf (_SC_PAGESIZE);
+
+  if (page <= 0 || size == 0)
+    return false;
+
+  const uintptr_t last = reinterpret_cast<uintptr_t> (data) + size - 1;
+  return (last % (uintptr_t) page) + litert_read_tail_bytes < (uintptr_t) page;
 }
 
 /**
@@ -272,6 +304,7 @@ class litert_subplugin final : public tensor_filter_subplugin
   gchar *model_path{}; /**< .tflite model file path */
   LiteRtHwAcceleratorSet accel_set{ kLiteRtHwAcceleratorCpu }; /**< accelerators to request */
   std::string signature_key{}; /**< requested signature key; empty = default */
+  bool zero_copy_input{ false }; /**< custom property ZeroCopyInput */
   LiteRtParamIndex signature_index{}; /**< resolved signature index */
 
   LiteRtEnvironment env{}; /**< borrowed from the shared environment; never destroyed here */
@@ -286,6 +319,9 @@ class litert_subplugin final : public tensor_filter_subplugin
   std::vector<size_t> input_tensor_sizes{}; /**< nnstreamer tensor sizes; each is <= its LiteRT buffer */
   std::vector<size_t> output_tensor_sizes{}; /**< nnstreamer tensor sizes; each is <= its LiteRT buffer */
 
+  std::vector<LiteRtRankedTensorType> input_types{}; /**< to wrap caller memory per invoke */
+  std::vector<char> input_wrappable{}; /**< same rule as output_wrappable */
+  std::vector<LiteRtTensorBuffer> invoke_inputs{}; /**< per-invoke argument array, storage reused */
   std::vector<LiteRtRankedTensorType> output_types{}; /**< to wrap caller memory per invoke */
   std::vector<char> output_wrappable{}; /**< LiteRT chose host memory, the sizes match exactly and it is worth wrapping */
   std::vector<LiteRtTensorBuffer> invoke_outputs{}; /**< per-invoke argument array, storage reused */
@@ -297,7 +333,7 @@ class litert_subplugin final : public tensor_filter_subplugin
   void setTensorMeta (LiteRtSignature sig, bool is_input, GstTensorsInfo *meta);
   void createTensorBuffers ();
   void releaseTensorBuffers ();
-  void fillInputBuffers (const GstTensorMemory *input);
+  void fillInputBuffers (const GstTensorMemory *input, wrapped_buffers &wrappers);
   bool inputShapeDiffers (const GstTensorsInfo *in_info) const;
   void rejectTypeChange (const GstTensorsInfo *in_info) const;
   void reshapeTo (const GstTensorsInfo *in_info);
@@ -364,6 +400,7 @@ litert_subplugin::cleanup ()
    *  inherit the previous model's accelerator or signature selection */
   accel_set = kLiteRtHwAcceleratorCpu;
   signature_key.clear ();
+  zero_copy_input = false;
   signature_index = 0;
 
   configured = false;
@@ -462,6 +499,14 @@ litert_subplugin::parseCustomProperties (const GstTensorFilterProperties *prop)
           accel_set = parseAcceleratorValue (option[1]);
         } else if (g_ascii_strcasecmp (option[0], "Signature") == 0) {
           signature_key = option[1];
+        } else if (g_ascii_strcasecmp (option[0], "ZeroCopyInput") == 0) {
+          if (g_ascii_strcasecmp (option[1], "true") == 0)
+            zero_copy_input = true;
+          else if (g_ascii_strcasecmp (option[1], "false") == 0)
+            zero_copy_input = false;
+          else
+            throw std::invalid_argument (std::string ("ZeroCopyInput must be true or false, not \"")
+                                         + option[1] + "\".");
         } else {
           ml_logw ("Unknown custom property [%s]. This is ignored.", option[0]);
         }
@@ -693,6 +738,28 @@ litert_subplugin::createTensorBuffers ()
                                 + std::to_string (buf_size) + " B) than the tensor ("
                                 + std::to_string (nns_size) + " B).");
     input_tensor_sizes.push_back ((size_t) nns_size);
+
+    LiteRtTensorBufferType buf_type;
+
+    input_types.push_back (ranked_type);
+
+    /** The same rule as the outputs below, and CPU only: what makes a
+     *  read-only input safe to wrap is the CPU path's read lock, while an
+     *  accelerator that accepts host memory takes the buffer through its own
+     *  registration, which promises neither. Unlike an output, an input may
+     *  be memory this element did not allocate, such as an uncached camera
+     *  buffer, so inputs are wrapped only with ZeroCopyInput:true. */
+    const bool wrappable = zero_copy_input && (accel_set == kLiteRtHwAcceleratorCpu)
+                           && (buf_size == (size_t) nns_size)
+                           && ((size_t) nns_size >= litert_wrap_min_bytes)
+                           && (LiteRtGetTensorBufferType (buf, &buf_type) == kLiteRtStatusOk)
+                           && (buf_type == kLiteRtTensorBufferTypeHostMemory);
+    input_wrappable.push_back (wrappable ? 1 : 0);
+
+    /** zeroCopyInputDirectPathElected and dynamicInvokeInputWrapGate in
+     *  unittest_filter_litert.cc match on "will be read directly". */
+    ml_logd ("litert input %u (%zu B) will be %s", i, (size_t) nns_size,
+        wrappable ? "read directly when aligned" : "copied");
   }
 
   for (i = 0; i < outputTensorMeta.num_tensors; ++i) {
@@ -752,6 +819,7 @@ litert_subplugin::createTensorBuffers ()
         wrappable ? "written directly when aligned" : "copied");
   }
 
+  invoke_inputs.resize (inputTensorMeta.num_tensors);
   invoke_outputs.resize (outputTensorMeta.num_tensors);
 }
 
@@ -847,22 +915,17 @@ litert_subplugin::invoke (const GstTensorMemory *input, GstTensorMemory *output)
    *  choice rather than a documented guarantee. This only blocks while
    *  another instance is being configured or torn down.
    *
-   *  Across instances, not within one: invoke_outputs below is instance state
-   *  written before the run, so a single instance still expects the one
-   *  streaming thread the framework gives it. */
+   *  Across instances, not within one: invoke_inputs and invoke_outputs are
+   *  instance state written before the run, so a single instance still
+   *  expects the one streaming thread the framework gives it. */
   std::shared_lock<std::shared_mutex> guard (litert_env_lock);
 
-  fillInputBuffers (input);
-
-  /** Let the run write straight into the caller's tensor where LiteRT will
-   *  accept it, which drops the read-back copy below for that tensor.
-   *
-   *  Only outputs. The input side is mapped GST_MAP_READ by tensor_filter and
-   *  its memory may be shared with another branch of the pipeline, so handing
-   *  it out as a writable buffer would rest on LiteRT never writing to an
-   *  input - which upstream does not state anywhere. */
   wrapped_buffers wrappers;
 
+  fillInputBuffers (input, wrappers);
+
+  /** Let the run write straight into the caller's tensor where LiteRT will
+   *  accept it, which drops the read-back copy below for that tensor. */
   for (i = 0; i < outputTensorMeta.num_tensors; ++i) {
     if (output[i].data == nullptr)
       throw std::invalid_argument ("Output tensor memory is null.");
@@ -874,7 +937,8 @@ litert_subplugin::invoke (const GstTensorMemory *input, GstTensorMemory *output)
                                    + std::to_string (output[i].size) + " B) does not match the model tensor ("
                                    + std::to_string (output_tensor_sizes[i]) + " B).");
 
-    if (output_wrappable[i] && isHostMemoryAligned (output[i].data)) {
+    if (output_wrappable[i] && isHostMemoryAligned (output[i].data)
+        && hasReadableTail (output[i].data, output[i].size)) {
       LiteRtTensorBuffer buf = nullptr;
 
       LITERT_CHECK (LiteRtCreateTensorBufferFromHostMemory (
@@ -887,7 +951,7 @@ litert_subplugin::invoke (const GstTensorMemory *input, GstTensorMemory *output)
   }
 
   LITERT_CHECK (LiteRtRunCompiledModel (compiled_model, signature_index,
-      input_buffers.size (), input_buffers.data (), invoke_outputs.size (),
+      invoke_inputs.size (), invoke_inputs.data (), invoke_outputs.size (),
       invoke_outputs.data ()));
 
   /* Read back the outputs that the run could not write into directly */
@@ -914,6 +978,9 @@ litert_subplugin::releaseTensorBuffers ()
     LiteRtDestroyTensorBuffer (buf);
   input_buffers.clear ();
   input_tensor_sizes.clear ();
+  input_types.clear ();
+  input_wrappable.clear ();
+  invoke_inputs.clear ();
 
   for (auto &buf : output_buffers)
     LiteRtDestroyTensorBuffer (buf);
@@ -925,10 +992,21 @@ litert_subplugin::releaseTensorBuffers ()
 }
 
 /**
- * @brief Copy the caller's inputs into the model's input buffers.
+ * @brief Hand the caller's inputs to the run, filling invoke_inputs.
+ *
+ * An input that qualifies is wrapped in place, the rest are copied into the
+ * model's managed input buffers. Wrapping is sound although tensor_filter maps
+ * inputs GST_MAP_READ and may share them with another branch: LiteRT locks an
+ * input for reading only, TFLite documents an input's custom allocation as
+ * read-only (Interpreter::SetCustomAllocationForTensor) and never runs an op
+ * in place on a graph input. zeroCopyInputPathEquivalence pins that with a
+ * read-only input.
+ *
+ * @param[in] input the caller's input tensors
+ * @param[in,out] wrappers takes the wrappers, which must outlive the run
  */
 void
-litert_subplugin::fillInputBuffers (const GstTensorMemory *input)
+litert_subplugin::fillInputBuffers (const GstTensorMemory *input, wrapped_buffers &wrappers)
 {
   for (guint i = 0; i < inputTensorMeta.num_tensors; ++i) {
     void *host_mem = nullptr;
@@ -944,10 +1022,22 @@ litert_subplugin::fillInputBuffers (const GstTensorMemory *input)
                                    + std::to_string (input[i].size) + " B) does not match the model tensor ("
                                    + std::to_string (input_tensor_sizes[i]) + " B).");
 
+    if (input_wrappable[i] && isHostMemoryAligned (input[i].data)
+        && hasReadableTail (input[i].data, input[i].size)) {
+      LiteRtTensorBuffer buf = nullptr;
+
+      LITERT_CHECK (LiteRtCreateTensorBufferFromHostMemory (
+          &input_types[i], input[i].data, input[i].size, nullptr, &buf));
+      wrappers.hold (buf);
+      invoke_inputs[i] = buf;
+      continue;
+    }
+
     LITERT_CHECK (LiteRtLockTensorBuffer (
         input_buffers[i], &host_mem, kLiteRtTensorBufferLockModeWrite));
     std::memcpy (host_mem, input[i].data, input[i].size);
     LITERT_CHECK (LiteRtUnlockTensorBuffer (input_buffers[i]));
+    invoke_inputs[i] = input_buffers[i];
   }
 }
 
@@ -1133,7 +1223,7 @@ litert_subplugin::reshapeTo (const GstTensorsInfo *in_info)
  * (gst_tensor_filter_allocate_in_invoke), so the output memory is allocated
  * here and handed over rather than written in place. That also means the
  * zero-copy output wrap does not apply on this path: there is no caller buffer
- * to write into, only one to produce.
+ * to write into, only one to produce. Inputs are wrapped as in invoke().
  */
 void
 litert_subplugin::invoke_dynamic (GstTensorFilterProperties *prop,
@@ -1166,9 +1256,11 @@ litert_subplugin::invoke_dynamic (GstTensorFilterProperties *prop,
     shared_guard.lock ();
   }
 
-  fillInputBuffers (input);
+  wrapped_buffers wrappers;
+
+  fillInputBuffers (input, wrappers);
   LITERT_CHECK (LiteRtRunCompiledModel (compiled_model, signature_index,
-      input_buffers.size (), input_buffers.data (), output_buffers.size (),
+      invoke_inputs.size (), invoke_inputs.data (), output_buffers.size (),
       output_buffers.data ()));
 
   /** Nothing reclaims these if the loop throws part way: the element skips
@@ -1260,8 +1352,11 @@ litert_subplugin::init_filter_litert (void)
   nnstreamer_filter_set_custom_property_desc (name, "Accelerators",
       "Hardware accelerators to enable: cpu, gpu, npu; combinable with '+' "
       "(e.g., \"npu+cpu\"). Default: cpu",
-      "Signature",
-      "Key of the model signature to run (default: the first signature)", NULL);
+      "Signature", "Key of the model signature to run (default: the first signature)",
+      "ZeroCopyInput",
+      "true or false: whether a large aligned input may be read in place "
+      "instead of copied (default: false)",
+      NULL);
 }
 
 /**
