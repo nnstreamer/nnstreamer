@@ -54,6 +54,7 @@
 #include <vector>
 
 #include <glib.h>
+#include <unistd.h>
 
 #include <nnstreamer_cppplugin_api_filter.hh>
 #include <nnstreamer_log.h>
@@ -166,6 +167,35 @@ inline bool
 isHostMemoryAligned (const void *data)
 {
   return (reinterpret_cast<uintptr_t> (data) % LITERT_HOST_MEMORY_BUFFER_ALIGNMENT) == 0;
+}
+
+/**
+ * @brief Bytes past a tensor's end that a CPU run may read.
+ *
+ * XNNPACK's XNN_EXTRA_BYTES: its kernels may load up to this much past the
+ * end of a tensor they read, and LiteRT's own host buffers are allocated that
+ * much larger for it (litert/runtime/tensor_buffer.cc). Caller memory carries
+ * no such tail, so a uint8 conv reading an output that ends right before an
+ * unmapped page faults; an output is read when another op consumes it.
+ */
+constexpr size_t litert_read_tail_bytes = 16;
+
+/**
+ * @brief Whether reading litert_read_tail_bytes past the end stays in the
+ * page of the last byte, so the over-read cannot page-fault. It still reads
+ * past the caller's allocation: memcheck reports that, and an MTE-tagged
+ * heap may trap it.
+ */
+inline bool
+hasReadableTail (const void *data, size_t size)
+{
+  static const long page = sysconf (_SC_PAGESIZE);
+
+  if (page <= 0 || size == 0)
+    return false;
+
+  const uintptr_t last = reinterpret_cast<uintptr_t> (data) + size - 1;
+  return (last % (uintptr_t) page) + litert_read_tail_bytes < (uintptr_t) page;
 }
 
 /**
@@ -874,7 +904,8 @@ litert_subplugin::invoke (const GstTensorMemory *input, GstTensorMemory *output)
                                    + std::to_string (output[i].size) + " B) does not match the model tensor ("
                                    + std::to_string (output_tensor_sizes[i]) + " B).");
 
-    if (output_wrappable[i] && isHostMemoryAligned (output[i].data)) {
+    if (output_wrappable[i] && isHostMemoryAligned (output[i].data)
+        && hasReadableTail (output[i].data, output[i].size)) {
       LiteRtTensorBuffer buf = nullptr;
 
       LITERT_CHECK (LiteRtCreateTensorBufferFromHostMemory (

@@ -17,10 +17,13 @@
 #include <glib.h>
 #include <glib/gstdio.h>
 #include <gst/gst.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <thread>
 #include <vector>
 
@@ -56,6 +59,12 @@ _GetModelFilePath (gchar **model_file, int option)
       break;
     case 4:
       model_name = "dynamic_batch_add_one.tflite";
+      break;
+    case 5:
+      model_name = "uint8_conv_chain.tflite";
+      break;
+    case 6:
+      model_name = "uint8_conv_chain_tail16.tflite";
       break;
     default:
       break;
@@ -1018,6 +1027,171 @@ TEST (nnstreamerFilterLiteRT, zeroCopyManyOutputsAligned)
     free (output_base[i]);
   }
   sp->close (&prop, &data);
+}
+
+/**
+ * @brief Map memory that ends a given distance before an inaccessible page.
+ * @param[in] size the tensor size
+ * @param[in] gap the bytes between the tensor's end and the page; size + gap
+ * must be a multiple of 64 so the start stays aligned
+ * @param[out] map the whole mapping, for munmap
+ * @param[out] map_size its size
+ * @return the tensor memory, or NULL on failure
+ */
+static guint8 *
+_MapBeforeGuardPage (gsize size, gsize gap, void **map, gsize *map_size)
+{
+  const gsize page = (gsize) sysconf (_SC_PAGESIZE);
+  const gsize pages = (size + gap + page - 1) / page;
+
+  *map_size = (pages + 1) * page;
+  *map = mmap (NULL, *map_size, PROT_READ | PROT_WRITE,
+      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (*map == MAP_FAILED) {
+    *map = NULL;
+    return NULL;
+  }
+
+  if (mprotect ((guint8 *) *map + pages * page, page, PROT_NONE) != 0)
+    return NULL;
+
+  return (guint8 *) *map + pages * page - gap - size;
+}
+
+/**
+ * @brief Run a uint8_conv_chain model with its input and first output ending
+ * given distances before an unmapped page, and compare the outputs with a
+ * reference run from misaligned buffers, which are always copied.
+ * @param[in] option the model, as _GetModelFilePath takes it
+ * @param[in] in_size the input size
+ * @param[in] out_size the sizes of the two outputs; the second conv reads the
+ * first one
+ * @param[in] gaps the distances to try
+ */
+static void
+_RunBeforeGuardPage (int option, gsize in_size, const gsize out_size[2],
+    std::initializer_list<gsize> gaps)
+{
+  void *data = NULL;
+  g_autofree gchar *model_file = NULL;
+  /* 8 B past a 64 B boundary: the reference run must take the copy path */
+  g_autofree guint8 *ref_in_block = (guint8 *) g_malloc (in_size + 72);
+  g_autofree guint8 *ref_out0_block = (guint8 *) g_malloc0 (out_size[0] + 72);
+  g_autofree guint8 *ref_out1 = (guint8 *) g_malloc0 (out_size[1]);
+  g_autofree guint8 *out1 = (guint8 *) g_malloc0 (out_size[1]);
+  guint8 *ref_in = ref_in_block + (72 - (guintptr) ref_in_block % 64);
+  guint8 *ref_out0 = ref_out0_block + (72 - (guintptr) ref_out0_block % 64);
+  GstTensorMemory input, output[2];
+
+  ASSERT_TRUE (_GetModelFilePath (&model_file, option));
+
+  const gchar *model_files[] = { model_file, NULL };
+  const GstTensorFilterFramework *sp = nnstreamer_filter_find ("litert");
+  ASSERT_TRUE (sp != nullptr);
+
+  GstTensorFilterProperties prop;
+  _SetFilterProp (&prop, "litert", model_files);
+
+  _direct_output_count = 0;
+  guint handler = _WatchDefaultLogDomain (_countDirectOutputs);
+  const int ret = sp->open (&prop, &data);
+  g_log_remove_handler (NULL, handler);
+  ASSERT_EQ (ret, 0);
+
+  EXPECT_EQ (_direct_output_count.load (), 1)
+      << "The first output no longer elects the wrap; this case would prove nothing.";
+
+  for (gsize k = 0; k < in_size; ++k)
+    ref_in[k] = (guint8) (k * 7);
+
+  ASSERT_EQ ((guintptr) ref_in % 64, 8U);
+  ASSERT_EQ ((guintptr) ref_out0 % 64, 8U);
+  input.data = ref_in;
+  input.size = in_size;
+  output[0].data = ref_out0;
+  output[0].size = out_size[0];
+  output[1].data = ref_out1;
+  output[1].size = out_size[1];
+  EXPECT_EQ (sp->invoke (NULL, &prop, data, &input, output), 0);
+
+  for (const gsize gap : gaps) {
+    void *in_map = NULL, *out_map = NULL;
+    gsize in_map_size = 0, out_map_size = 0;
+    guint8 *in = _MapBeforeGuardPage (in_size, gap, &in_map, &in_map_size);
+    guint8 *out0 = _MapBeforeGuardPage (out_size[0], gap, &out_map, &out_map_size);
+
+    EXPECT_TRUE (in != NULL && out0 != NULL) << "Cannot map the guarded tensors.";
+    if (in != NULL && out0 != NULL) {
+      EXPECT_EQ ((guintptr) in % 64, 0U);
+      EXPECT_EQ ((guintptr) out0 % 64, 0U);
+      memcpy (in, ref_in, in_size);
+      memset (out0, 0xAA, out_size[0]);
+      memset (out1, 0xAA, out_size[1]);
+
+      input.data = in;
+      output[0].data = out0;
+      output[1].data = out1;
+      EXPECT_EQ (sp->invoke (NULL, &prop, data, &input, output), 0);
+
+      EXPECT_EQ (memcmp (out0, ref_out0, out_size[0]), 0)
+          << "The first output differs from the reference, " << gap
+          << " B before the page.";
+      EXPECT_EQ (memcmp (out1, ref_out1, out_size[1]), 0)
+          << "The second output differs from the reference, " << gap
+          << " B before the page.";
+    }
+
+    if (in_map != NULL)
+      munmap (in_map, in_map_size);
+    if (out_map != NULL)
+      munmap (out_map, out_map_size);
+  }
+
+  sp->close (&prop, &data);
+}
+
+/**
+ * @brief Positive case: an aligned output ending right before an unmapped page
+ * is copied, not wrapped, and the run does not fault; 64 B short of it, it is
+ * wrapped and the over-read fits.
+ *
+ * A CPU run may read up to 16 B past the end of a tensor (XNNPACK's
+ * XNN_EXTRA_BYTES), which LiteRT's own buffers leave room for and caller
+ * memory does not. uint8_conv_chain.tflite does exactly that read on its
+ * 409600 B first output, which the second conv consumes; it clears the size
+ * gate and elects the wrap. Placed so that its last byte is the last
+ * accessible one, wrapping it faults. The input, placed the same way, is
+ * read by the same kind of kernel, which only matters once inputs are
+ * wrapped too.
+ *
+ * The second placement, 64 B short of the page, runs the over-reading kernels
+ * on wrapped memory. zeroCopyTailExactlyFits takes the 16 B placement that
+ * tensors of these sizes cannot.
+ */
+TEST (nnstreamerFilterLiteRT, zeroCopyTailAtPageEnd)
+{
+  const gsize out_size[2] = { 320 * 320 * 4, 320 * 320 };
+
+  _RunBeforeGuardPage (5, 320 * 320 * 3, out_size, { 0, 64 });
+}
+
+/**
+ * @brief Positive case: an aligned output ending exactly 16 B before an
+ * unmapped page, the nearest placement the tail check accepts, is wrapped and
+ * the run does not fault.
+ *
+ * The tensors of uint8_conv_chain_tail16.tflite are 48 B past a multiple of
+ * 64 long, so an aligned one can end exactly 16 B before a page, which a
+ * multiple of 64 cannot. Its second conv reads the first output. Its first
+ * conv reads past the end of the input (memcheck sees 8 B loads crossing it),
+ * which only matters once inputs are wrapped too. A LiteRT update that reads
+ * further than 16 B past the end faults here instead of in a pipeline.
+ */
+TEST (nnstreamerFilterLiteRT, zeroCopyTailExactlyFits)
+{
+  const gsize out_size[2] = { 80 * 1281 * 3, 80 * 1281 };
+
+  _RunBeforeGuardPage (6, 80 * 1281 * 3, out_size, { 16 });
 }
 
 /**
