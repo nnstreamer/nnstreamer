@@ -25,6 +25,7 @@ index.md
 		how-to-run-examples.md
 			gst-launch-script-example.md
 		how-to-use-testcases.md
+		how-to-use-tflite-delegates.md
 		how-to-write-testcase.md
 		contributing.md
 		nnstreamer_capi.md
