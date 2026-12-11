@@ -854,9 +854,13 @@ if gtest_dep.found()
 
   # LiteRT unittest
   if litert_support_is_available
+    # Executable symbol interposition counts LiteRT tensor buffer wraps on Linux only.
+    litert_wrap_observer = host_machine.system() == 'linux'
     unittest_filter_litert = executable('unittest_filter_litert',
       join_paths('nnstreamer_filter_litert', 'unittest_filter_litert.cc'),
-      dependencies: [nnstreamer_unittest_deps, thread_dep],
+      dependencies: [nnstreamer_unittest_deps, thread_dep, libdl_dep],
+      cpp_args: litert_wrap_observer ? ['-DNNSTREAMER_TEST_LITERT_WRAP_OBSERVER'] : [],
+      export_dynamic: litert_wrap_observer,
       install: get_option('install-test'),
       install_dir: unittest_install_dir
     )

@@ -34,6 +34,83 @@
 #include "nnstreamer_plugin_api.h"
 #include "nnstreamer_plugin_api_util.h"
 
+#ifdef NNSTREAMER_TEST_LITERT_WRAP_OBSERVER
+#include <dlfcn.h>
+#include <link.h>
+
+/** @brief Tensor memory whose wraps are counted: the input and both outputs. */
+static thread_local const void *_wrap_watched[3];
+/** @brief How often each watched memory was wrapped since the last reset. */
+static thread_local int _wrap_seen[3];
+
+/**
+ * @brief dl_iterate_phdr callback: note the path of the loaded LiteRT runtime.
+ * @param[in] info the loaded object
+ * @param[in] size unused
+ * @param[out] found where to store the path
+ * @return non-zero to stop at the first match
+ */
+static int
+_FindLiteRtLibrary (struct dl_phdr_info *info, size_t size, void *found)
+{
+  const char *slash = strrchr (info->dlpi_name, '/');
+  const char *base = slash != nullptr ? slash + 1 : info->dlpi_name;
+
+  (void) size;
+  if (!g_str_has_prefix (base, "libLiteRt.so"))
+    return 0;
+
+  *(const char **) found = info->dlpi_name;
+  return 1;
+}
+
+/**
+ * @brief Count the tensor buffers created around watched caller memory, then
+ * create them with LiteRT's own function.
+ *
+ * The executable exports this, so the sub-plugin's call lands here first. The
+ * sub-plugin loads libLiteRt.so with local binding, out of RTLD_NEXT's reach,
+ * so the real function is looked up in the already loaded library, found by
+ * its file name, whatever version suffix that carries. The LiteRT types are
+ * opaque here; this file does not include the LiteRT headers.
+ *
+ * libLiteRt.so binds some of its own calls to this symbol too, so those land
+ * here as well. In LiteRT 2.2.0 none of them wraps memory a test watches, so
+ * each count is the sub-plugin's; a release that starts to would show as a
+ * count of 2.
+ */
+extern "C" int
+LiteRtCreateTensorBufferFromHostMemory (const void *tensor_type,
+    void *host_buffer_addr, size_t host_buffer_size, void *deallocator, void **buffer)
+{
+  using Create = int (*) (const void *, void *, size_t, void *, void **);
+  Create create = nullptr;
+  const char *path = nullptr;
+  void *lib = nullptr;
+
+  if (dl_iterate_phdr (_FindLiteRtLibrary, &path) != 0)
+    lib = dlopen (path, RTLD_LAZY | RTLD_NOLOAD);
+
+  if (lib != nullptr) {
+    create = reinterpret_cast<Create> (dlsym (lib, "LiteRtCreateTensorBufferFromHostMemory"));
+    dlclose (lib);
+  }
+  if (create == nullptr)
+    g_printerr ("The wrap counter cannot find LiteRT's own "
+                "LiteRtCreateTensorBufferFromHostMemory; every wrap fails.\n");
+
+  for (int k = 0; k < 3; ++k) {
+    if (host_buffer_addr != nullptr && host_buffer_addr == _wrap_watched[k])
+      ++_wrap_seen[k];
+  }
+
+  /* 1 is kLiteRtStatusErrorInvalidArgument: fail the run, not the process */
+  return create != nullptr ? create (tensor_type, host_buffer_addr,
+                                 host_buffer_size, deallocator, buffer) :
+                             1;
+}
+#endif
+
 /**
  * @brief internal function to get model file path
  */
@@ -1029,6 +1106,418 @@ TEST (nnstreamerFilterLiteRT, zeroCopyManyOutputsAligned)
   sp->close (&prop, &data);
 }
 
+static std::atomic<int> _input_line_count (0);
+static std::atomic<int> _direct_input_count (0);
+
+/**
+ * @brief GLib log handler counting the input wrap decisions the subplugin logs.
+ * @param[in] domain log domain, forwarded to the default handler
+ * @param[in] level log level, forwarded to the default handler
+ * @param[in] message the log message to inspect
+ * @param[in] user_data unused, forwarded to the default handler
+ */
+static void
+_countDirectInputs (const gchar *domain, GLogLevelFlags level,
+    const gchar *message, gpointer user_data)
+{
+  if (message != NULL && g_strstr_len (message, -1, "litert input ") != NULL
+      && g_strstr_len (message, -1, " will be ") != NULL) {
+    ++_input_line_count;
+    if (g_strstr_len (message, -1, "will be read directly") != NULL)
+      ++_direct_input_count;
+  }
+
+  g_log_default_handler (domain, level, message, user_data);
+}
+
+/**
+ * @brief Open a model and count how many of its inputs elect the direct path.
+ * @param[in] option the model, as _GetModelFilePath takes it
+ * @param[out] lines the number of input decisions logged
+ * @param[out] direct the number of those that elected the direct path
+ * @param[in] custom the custom property string, or NULL
+ */
+static void
+_CountInputWrapElection (int option, int *lines, int *direct, const gchar *custom = NULL)
+{
+  void *data = NULL;
+  g_autofree gchar *model_file = NULL;
+  GstTensorFilterProperties prop;
+
+  *lines = *direct = -1;
+  ASSERT_TRUE (_GetModelFilePath (&model_file, option));
+
+  const gchar *model_files[] = { model_file, NULL };
+  const GstTensorFilterFramework *sp = nnstreamer_filter_find ("litert");
+  ASSERT_TRUE (sp != nullptr);
+  _SetFilterProp (&prop, "litert", model_files, custom);
+
+  _input_line_count = 0;
+  _direct_input_count = 0;
+  guint handler = _WatchDefaultLogDomain (_countDirectInputs);
+
+  const int ret = sp->open (&prop, &data);
+
+  g_log_remove_handler (NULL, handler);
+  ASSERT_EQ (ret, 0);
+
+  *lines = _input_line_count.load ();
+  *direct = _direct_input_count.load ();
+  sp->close (&prop, &data);
+}
+
+/**
+ * @brief Positive case: with ZeroCopyInput:true, an input above the size gate
+ * elects the direct path, one below it does not.
+ *
+ * The float mobilenet input is 602112 B and the quantized one 150528 B, on
+ * either side of the 256 KiB gate. Both paths return the same bytes, so the
+ * logged decision is the only place the choice shows.
+ */
+TEST (nnstreamerFilterLiteRT, zeroCopyInputDirectPathElected)
+{
+  int lines, direct;
+
+  _input_line_count = 0;
+  guint handler = _WatchDefaultLogDomain (_countDirectInputs);
+  _ProbeDefaultLogDomain (G_LOG_LEVEL_DEBUG,
+      "[probe] litert input will be counted: handler self-check");
+  g_log_remove_handler (NULL, handler);
+  ASSERT_EQ (_input_line_count.load (), 1)
+      << "The handler did not see a probe, so the counts below prove nothing.";
+
+  _CountInputWrapElection (1, &lines, &direct, "ZeroCopyInput:true");
+  EXPECT_EQ (lines, 1);
+  EXPECT_EQ (direct, 1) << "The 602112 B float input did not elect the direct path; "
+                           "the input zero-copy path is no longer reachable.";
+
+  _CountInputWrapElection (0, &lines, &direct, "ZeroCopyInput:true");
+  EXPECT_EQ (lines, 1);
+  EXPECT_EQ (direct, 0) << "The 150528 B quantized input elected the direct path "
+                           "although it is below the size gate.";
+}
+
+/**
+ * @brief Positive case: an input is wrapped only when the CPU alone is asked for.
+ *
+ * What makes wrapping a read-only input safe is the read lock of LiteRT's CPU
+ * path; an accelerator that accepts host memory registers the buffer its own
+ * way. Asking for gpu+cpu or npu+cpu still opens where neither accelerator
+ * exists, falling back to the CPU, and must keep the copy all the same. Each
+ * case asks for the wrap with ZeroCopyInput:true.
+ */
+TEST (nnstreamerFilterLiteRT, zeroCopyInputCpuOnly)
+{
+  int lines, direct;
+
+  _CountInputWrapElection (1, &lines, &direct, "Accelerators:cpu,ZeroCopyInput:true");
+  EXPECT_EQ (lines, 1);
+  EXPECT_EQ (direct, 1) << "An explicit Accelerators:cpu did not elect the direct path.";
+
+  for (const gchar *custom : { "Accelerators:gpu+cpu,ZeroCopyInput:true",
+           "Accelerators:npu+cpu,ZeroCopyInput:true" }) {
+    _CountInputWrapElection (1, &lines, &direct, custom);
+    EXPECT_EQ (lines, 1) << custom << " did not open or log its input decision.";
+    EXPECT_EQ (direct, 0) << custom << " elected the direct path for an input.";
+  }
+}
+
+/**
+ * @brief Positive case: an input that could be wrapped is copied unless
+ * ZeroCopyInput is true, in any letter case: by default, with the CPU named
+ * explicitly, and with ZeroCopyInput:false.
+ */
+TEST (nnstreamerFilterLiteRT, zeroCopyInputPropertyOptIn)
+{
+  int lines, direct;
+
+  for (const gchar *custom :
+      { (const gchar *) NULL, "Accelerators:cpu", "ZeroCopyInput:false" }) {
+    _CountInputWrapElection (1, &lines, &direct, custom);
+    EXPECT_EQ (lines, 1) << (custom ? custom : "(none)");
+    EXPECT_EQ (direct, 0) << (custom ? custom : "(none)")
+                          << " elected the direct path without ZeroCopyInput:true.";
+  }
+
+  _CountInputWrapElection (1, &lines, &direct, "Accelerators:cpu,ZeroCopyInput:TRUE");
+  EXPECT_EQ (lines, 1);
+  EXPECT_EQ (direct, 1) << "ZeroCopyInput:TRUE did not elect the direct path.";
+}
+
+/**
+ * @brief Positive case: invoke wraps exactly what open elected, no more.
+ *
+ * The election tests above read the decision logged at open; this one counts
+ * the tensor buffers invoke actually builds around the caller's memory, so an
+ * invoke that stopped consulting the election would show. uint8_conv_chain
+ * has a wrap-eligible input and first output, and a 102400 B second output
+ * below the size gate. All three are aligned and end well before a page end,
+ * except the first two in the misaligned case. The input is wrapped only with
+ * ZeroCopyInput:true and the CPU alone; the default, ZeroCopyInput:false and
+ * an accelerator besides the CPU leave it unwrapped. The second output is
+ * never wrapped. The first output is checked only where its outcome
+ * does not depend on the machine.
+ */
+TEST (nnstreamerFilterLiteRT, zeroCopyWrapAtInvoke)
+{
+#ifndef NNSTREAMER_TEST_LITERT_WRAP_OBSERVER
+  GTEST_SKIP () << "Counting wraps needs symbol interposition (Linux only).";
+#else
+  const gsize page = (gsize) sysconf (_SC_PAGESIZE);
+  const gsize in_size = 320 * 320 * 3;
+  const gsize out_size[2] = { 320 * 320 * 4, 320 * 320 };
+  const struct {
+    const gchar *custom;
+    gsize offset;
+    int input_wraps;
+    int output_wraps; /* -1: not checked */
+  } cases[] = {
+    { "ZeroCopyInput:true", 64, 1, 1 },
+    { NULL, 64, 0, 1 },
+    { "ZeroCopyInput:false", 64, 0, 1 },
+    { "Accelerators:gpu+cpu,ZeroCopyInput:true", 64, 0, -1 },
+    { "ZeroCopyInput:true", 72, 0, 0 },
+  };
+  void *in_base = NULL, *out_base = NULL, *out1_base = NULL;
+  g_autofree gchar *model_file = NULL;
+
+  ASSERT_TRUE (_GetModelFilePath (&model_file, 5));
+
+  const gchar *model_files[] = { model_file, NULL };
+  const GstTensorFilterFramework *sp = nnstreamer_filter_find ("litert");
+  ASSERT_TRUE (sp != nullptr);
+
+  const bool allocated = posix_memalign (&in_base, page, in_size + 128) == 0
+                         && posix_memalign (&out_base, page, out_size[0] + 128) == 0
+                         && posix_memalign (&out1_base, page, out_size[1] + 128) == 0;
+  EXPECT_TRUE (allocated);
+
+  for (const auto &c : cases) {
+    void *data = NULL;
+    GstTensorFilterProperties prop;
+    GstTensorMemory input, output[2];
+
+    if (!allocated)
+      break;
+
+    _SetFilterProp (&prop, "litert", model_files, c.custom);
+    EXPECT_EQ (sp->open (&prop, &data), 0) << (c.custom ? c.custom : "(none)");
+    if (data == NULL)
+      continue;
+
+    input.data = (guint8 *) in_base + c.offset;
+    input.size = in_size;
+    output[0].data = (guint8 *) out_base + c.offset;
+    output[0].size = out_size[0];
+    output[1].data = (guint8 *) out1_base + 64;
+    output[1].size = out_size[1];
+    memset (input.data, 7, in_size);
+
+    _wrap_watched[0] = input.data;
+    _wrap_watched[1] = output[0].data;
+    _wrap_watched[2] = output[1].data;
+    _wrap_seen[0] = _wrap_seen[1] = _wrap_seen[2] = 0;
+    EXPECT_EQ (sp->invoke (NULL, &prop, data, &input, output), 0);
+    _wrap_watched[0] = _wrap_watched[1] = _wrap_watched[2] = NULL;
+
+    EXPECT_EQ (_wrap_seen[0], c.input_wraps)
+        << "input, " << (c.custom ? c.custom : "(none)") << ", offset " << c.offset;
+    if (c.output_wraps >= 0) {
+      EXPECT_EQ (_wrap_seen[1], c.output_wraps)
+          << "first output, " << (c.custom ? c.custom : "(none)") << ", offset "
+          << c.offset;
+    }
+    EXPECT_EQ (_wrap_seen[2], 0) << "the second output is below the size gate";
+
+    sp->close (&prop, &data);
+  }
+
+  free (in_base);
+  free (out_base);
+  free (out1_base);
+#endif
+}
+
+/**
+ * @brief Fill a float input with a deterministic pattern.
+ * @param[out] data the input to fill
+ * @param[in] count the number of floats
+ * @param[in] stride the step that tells one pattern from another
+ */
+static void
+_FillInputPattern (float *data, gsize count, guint stride)
+{
+  for (gsize i = 0; i < count; ++i)
+    data[i] = (float) ((i * stride) % 251) / 251.0f - 0.5f;
+}
+
+/**
+ * @brief Positive case: a wrapped input gives the same result as a copied one.
+ *
+ * Four invokes of the float mobilenet. Input B goes first, misaligned, so it
+ * is copied and stays in the managed input buffer. Input A follows aligned,
+ * which wraps it; a run that took the managed buffer instead would answer for
+ * B. Then C, B's values in other aligned memory, is wrapped right after A, as
+ * a pipeline cycling through a buffer pool does; a run that kept A's
+ * registration would answer for A. Last, A is copied from a misaligned buffer
+ * for the reference result.
+ *
+ * The aligned A lives in pages made read-only, so it also pins what the wrap
+ * relies on: tensor_filter maps inputs GST_MAP_READ and may share them with
+ * another branch, so a run must never write to one. If a LiteRT update starts
+ * writing to its inputs, this case crashes. A starts 64 B into its mapping,
+ * so it does not end on a page boundary and the tail check lets it be wrapped.
+ */
+TEST (nnstreamerFilterLiteRT, zeroCopyInputPathEquivalence)
+{
+  const gsize in_size = sizeof (float) * 224 * 224 * 3;
+  const gsize out_size = sizeof (float) * 1001;
+  const gsize page = (gsize) sysconf (_SC_PAGESIZE);
+  const gsize ro_size = (in_size + 64 + page - 1) / page * page;
+  void *data = NULL;
+  void *misaligned_base = NULL;
+  g_autofree gchar *model_file = NULL;
+  g_autofree float *out_a_wrap = (float *) g_malloc0 (out_size);
+  g_autofree float *out_a_copy = (float *) g_malloc0 (out_size);
+  g_autofree float *out_b = (float *) g_malloc0 (out_size);
+  g_autofree float *out_c = (float *) g_malloc0 (out_size);
+  void *c_base = NULL;
+  GstTensorMemory input, output;
+
+  ASSERT_TRUE (_GetModelFilePath (&model_file, 1));
+
+  const gchar *model_files[] = { model_file, NULL };
+  const GstTensorFilterFramework *sp = nnstreamer_filter_find ("litert");
+  ASSERT_TRUE (sp != nullptr);
+
+  GstTensorFilterProperties prop;
+  _SetFilterProp (&prop, "litert", model_files, "ZeroCopyInput:true");
+  ASSERT_EQ (sp->open (&prop, &data), 0);
+
+  void *ro = mmap (
+      NULL, ro_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE (ro, MAP_FAILED);
+  float *ro_input = (float *) ((guint8 *) ro + 64);
+  _FillInputPattern (ro_input, in_size / sizeof (float), 1U);
+  ASSERT_EQ (mprotect (ro, ro_size, PROT_READ), 0);
+
+  /* offset by 8 B from a 64 B boundary, so the copy path is taken */
+  ASSERT_EQ (posix_memalign (&misaligned_base, 64, in_size + 64), 0);
+  float *misaligned = (float *) ((guint8 *) misaligned_base + 8);
+  ASSERT_EQ (posix_memalign (&c_base, page, in_size + 128), 0);
+  float *c_input = (float *) ((guint8 *) c_base + 64);
+  _FillInputPattern (c_input, in_size / sizeof (float), 7U);
+
+  input.size = in_size;
+  output.size = out_size;
+
+  _FillInputPattern (misaligned, in_size / sizeof (float), 7U);
+  input.data = misaligned;
+  output.data = out_b;
+  EXPECT_EQ (sp->invoke (NULL, &prop, data, &input, &output), 0);
+
+  input.data = ro_input;
+  output.data = out_a_wrap;
+  EXPECT_EQ (sp->invoke (NULL, &prop, data, &input, &output), 0);
+
+  input.data = c_input;
+  output.data = out_c;
+  EXPECT_EQ (sp->invoke (NULL, &prop, data, &input, &output), 0);
+
+  _FillInputPattern (misaligned, in_size / sizeof (float), 1U);
+  input.data = misaligned;
+  output.data = out_a_copy;
+  EXPECT_EQ (sp->invoke (NULL, &prop, data, &input, &output), 0);
+
+  EXPECT_EQ (memcmp (out_a_wrap, out_a_copy, out_size), 0)
+      << "A wrapped input and the same input copied gave different outputs.";
+  EXPECT_NE (memcmp (out_a_wrap, out_b, out_size), 0)
+      << "The wrapped input gave the previous copied input's result; the run "
+         "read the managed buffer instead of the caller's memory.";
+  EXPECT_EQ (memcmp (out_c, out_b, out_size), 0)
+      << "A second wrapped input did not give the result its values give when "
+         "copied; the run may have kept the first wrapped input.";
+
+  sp->close (&prop, &data);
+  free (misaligned_base);
+  free (c_base);
+  munmap (ro, ro_size);
+}
+
+/**
+ * @brief Negative case: an input one byte off the model size is refused
+ * before the run, whichever side it is off and whether or not its alignment
+ * would have let it be wrapped.
+ */
+TEST (nnstreamerFilterLiteRT, zeroCopyInputWrapSizeMismatch_n)
+{
+  const gsize model_size = sizeof (float) * 224 * 224 * 3;
+  const gsize out_size = sizeof (float) * 1001;
+  void *data = NULL;
+  void *base = NULL;
+  GstTensorMemory input, output;
+  g_autofree gchar *model_file = NULL;
+
+  ASSERT_TRUE (_GetModelFilePath (&model_file, 1));
+
+  const gchar *model_files[] = { model_file, NULL };
+  const GstTensorFilterFramework *sp = nnstreamer_filter_find ("litert");
+  ASSERT_TRUE (sp != nullptr);
+
+  GstTensorFilterProperties prop;
+  _SetFilterProp (&prop, "litert", model_files, "ZeroCopyInput:true");
+
+  ASSERT_EQ (posix_memalign (&base, 64, model_size + 64), 0);
+  memset (base, 0, model_size + 64);
+  output.size = out_size;
+  output.data = g_malloc (out_size);
+  memset (output.data, 0xAA, out_size);
+
+  ASSERT_EQ (sp->open (&prop, &data), 0);
+
+  /** Offset 0 is aligned and would be wrapped; offset 8 would be copied. */
+  for (const gsize offset : { (gsize) 0, (gsize) 8 }) {
+    input.data = (guint8 *) base + offset;
+
+    for (const gsize size : { model_size - 1, model_size + 1 }) {
+      input.size = size;
+      EXPECT_NE (sp->invoke (NULL, &prop, data, &input, &output), 0)
+          << "An input of " << size << " B at offset " << offset
+          << " was accepted for a " << model_size << " B tensor.";
+    }
+  }
+
+  for (gsize b = 0; b < out_size; ++b) {
+    if (((guint8 *) output.data)[b] != 0xAA) {
+      ADD_FAILURE () << "A refused invoke ran and wrote the output at byte " << b << ".";
+      break;
+    }
+  }
+
+  sp->close (&prop, &data);
+  g_free (output.data);
+  free (base);
+}
+
+/**
+ * @brief GLib log handler counting inputs and outputs that elect the direct path.
+ * @param[in] domain log domain, forwarded to the default handler
+ * @param[in] level log level, forwarded to the default handler
+ * @param[in] message the log message to inspect
+ * @param[in] user_data unused, forwarded to the default handler
+ */
+static void
+_countDirectBoth (const gchar *domain, GLogLevelFlags level,
+    const gchar *message, gpointer user_data)
+{
+  if (message != NULL && g_strstr_len (message, -1, "will be read directly") != NULL)
+    ++_direct_input_count;
+  if (message != NULL && g_strstr_len (message, -1, "will be written directly") != NULL)
+    ++_direct_output_count;
+
+  g_log_default_handler (domain, level, message, user_data);
+}
+
 /**
  * @brief Map memory that ends a given distance before an inaccessible page.
  * @param[in] size the tensor size
@@ -1090,14 +1579,17 @@ _RunBeforeGuardPage (int option, gsize in_size, const gsize out_size[2],
   ASSERT_TRUE (sp != nullptr);
 
   GstTensorFilterProperties prop;
-  _SetFilterProp (&prop, "litert", model_files);
+  _SetFilterProp (&prop, "litert", model_files, "ZeroCopyInput:true");
 
+  _direct_input_count = 0;
   _direct_output_count = 0;
-  guint handler = _WatchDefaultLogDomain (_countDirectOutputs);
+  guint handler = _WatchDefaultLogDomain (_countDirectBoth);
   const int ret = sp->open (&prop, &data);
   g_log_remove_handler (NULL, handler);
   ASSERT_EQ (ret, 0);
 
+  EXPECT_EQ (_direct_input_count.load (), 1)
+      << "The input no longer elects the wrap; this case would prove nothing.";
   EXPECT_EQ (_direct_output_count.load (), 1)
       << "The first output no longer elects the wrap; this case would prove nothing.";
 
@@ -1151,18 +1643,17 @@ _RunBeforeGuardPage (int option, gsize in_size, const gsize out_size[2],
 }
 
 /**
- * @brief Positive case: an aligned output ending right before an unmapped page
- * is copied, not wrapped, and the run does not fault; 64 B short of it, it is
- * wrapped and the over-read fits.
+ * @brief Positive case: aligned tensors ending right before an unmapped page
+ * are copied, not wrapped, and the run does not fault; 64 B short of it they
+ * are wrapped and the over-read fits.
  *
  * A CPU run may read up to 16 B past the end of a tensor (XNNPACK's
  * XNN_EXTRA_BYTES), which LiteRT's own buffers leave room for and caller
  * memory does not. uint8_conv_chain.tflite does exactly that read on its
- * 409600 B first output, which the second conv consumes; it clears the size
- * gate and elects the wrap. Placed so that its last byte is the last
- * accessible one, wrapping it faults. The input, placed the same way, is
- * read by the same kind of kernel, which only matters once inputs are
- * wrapped too.
+ * 307200 B input and on its 409600 B first output, which the second conv
+ * consumes; both clear the size gate and elect the wrap. Placed so that their
+ * last byte is the last accessible one, wrapping either faults - the input
+ * through the input wrap, the output through the output wrap that #4905 added.
  *
  * The second placement, 64 B short of the page, runs the over-reading kernels
  * on wrapped memory. zeroCopyTailExactlyFits takes the 16 B placement that
@@ -1176,16 +1667,16 @@ TEST (nnstreamerFilterLiteRT, zeroCopyTailAtPageEnd)
 }
 
 /**
- * @brief Positive case: an aligned output ending exactly 16 B before an
- * unmapped page, the nearest placement the tail check accepts, is wrapped and
- * the run does not fault.
+ * @brief Positive case: aligned tensors ending exactly 16 B before an unmapped
+ * page, the nearest placement the tail check accepts, are wrapped and the run
+ * does not fault.
  *
  * The tensors of uint8_conv_chain_tail16.tflite are 48 B past a multiple of
  * 64 long, so an aligned one can end exactly 16 B before a page, which a
- * multiple of 64 cannot. Its second conv reads the first output. Its first
- * conv reads past the end of the input (memcheck sees 8 B loads crossing it),
- * which only matters once inputs are wrapped too. A LiteRT update that reads
- * further than 16 B past the end faults here instead of in a pipeline.
+ * multiple of 64 cannot. Its first conv reads past the end of the input
+ * (memcheck sees 8 B loads crossing it), and its second conv reads the first
+ * output. A LiteRT update that reads further than 16 B past the end faults
+ * here instead of in a pipeline.
  */
 TEST (nnstreamerFilterLiteRT, zeroCopyTailExactlyFits)
 {
@@ -1281,6 +1772,55 @@ TEST (nnstreamerFilterLiteRT, customProp02_n)
 
   ret = sp->open (&prop, &data);
   EXPECT_NE (ret, 0);
+}
+
+static std::atomic<int> _zero_copy_input_error_count (0);
+
+/**
+ * @brief Log handler counting the refusal of a ZeroCopyInput value.
+ * @param[in] domain the log domain
+ * @param[in] level the log level
+ * @param[in] message the formatted message
+ * @param[in] user_data unused, forwarded to the default handler
+ */
+static void
+_countZeroCopyInputErrors (const gchar *domain, GLogLevelFlags level,
+    const gchar *message, gpointer user_data)
+{
+  if (message != NULL
+      && g_strstr_len (message, -1, "ZeroCopyInput must be true or false") != NULL)
+    ++_zero_copy_input_error_count;
+
+  g_log_default_handler (domain, level, message, user_data);
+}
+
+/**
+ * @brief Negative case: a ZeroCopyInput value other than true or false is
+ * refused at open, for that reason.
+ */
+TEST (nnstreamerFilterLiteRT, customProp03_n)
+{
+  int ret;
+  void *data = NULL;
+  g_autofree gchar *model_file = NULL;
+
+  ASSERT_TRUE (_GetModelFilePath (&model_file, 1));
+
+  const gchar *model_files[] = { model_file, NULL };
+  const GstTensorFilterFramework *sp = nnstreamer_filter_find ("litert");
+  ASSERT_TRUE (sp != nullptr);
+
+  GstTensorFilterProperties prop;
+  _SetFilterProp (&prop, "litert", model_files, "ZeroCopyInput:yes");
+
+  _zero_copy_input_error_count = 0;
+  guint handler = _WatchDefaultLogDomain (_countZeroCopyInputErrors);
+  ret = sp->open (&prop, &data);
+  g_log_remove_handler (NULL, handler);
+
+  EXPECT_EQ (ret, -EINVAL);
+  EXPECT_GE (_zero_copy_input_error_count.load (), 1)
+      << "The open failed, but not because ZeroCopyInput:yes was refused.";
 }
 
 /**
@@ -2362,6 +2902,113 @@ TEST (nnstreamerFilterLiteRT, dynamicInvokeNewShapeReshapesOnce)
   EXPECT_TRUE (invoked_ok) << "Invoking at a new shape failed.";
   EXPECT_EQ (_reshape_count.load (), 1)
       << "Expected exactly one reshape for three invokes at one new shape.";
+
+  gst_tensors_info_free (&prop.input_meta);
+  gst_tensors_info_free (&prop.output_meta);
+  sp->close (&prop, &data);
+}
+
+/**
+ * @brief Positive case: with ZeroCopyInput:true, the input wrap gate sits
+ * exactly at 256 KiB, and a wrapped input on the dynamic path still gives the
+ * right answer.
+ *
+ * The dynamic fixture takes any batch of four floats, so a reshape can put the
+ * input one row either side of the gate: batch 16383 is 262128 B and is
+ * copied, batch 16384 is exactly 262144 B and is wrapped. Each reshape logs
+ * the decision again, and on Linux the wraps invoke builds are counted as in
+ * zeroCopyWrapAtInvoke. The values are checked as well, since a run that kept
+ * the freshly created managed buffer instead of the wrapped input would return
+ * 1 everywhere rather than input + 1.
+ */
+TEST (nnstreamerFilterLiteRT, dynamicInvokeInputWrapGate)
+{
+  const gsize page = (gsize) sysconf (_SC_PAGESIZE);
+  void *data = NULL;
+  g_autofree gchar *model_file = NULL;
+  guint dims[NNS_TENSOR_RANK_LIMIT] = { 0 };
+
+  ASSERT_TRUE (_GetModelFilePath (&model_file, 4));
+
+  const gchar *model_files[] = { model_file, NULL };
+  const GstTensorFilterFramework *sp = nnstreamer_filter_find ("litert");
+  ASSERT_TRUE (sp != nullptr);
+
+  GstTensorFilterProperties prop;
+  _SetFilterProp (&prop, "litert", model_files, "ZeroCopyInput:true");
+  prop.invoke_dynamic = 1;
+
+  ASSERT_EQ (sp->open (&prop, &data), 0);
+
+  guint handler = _WatchDefaultLogDomain (_countDirectInputs);
+  _input_line_count = 0;
+  _ProbeDefaultLogDomain (G_LOG_LEVEL_DEBUG,
+      "[probe] litert input will be counted: handler self-check");
+  EXPECT_EQ (_input_line_count.load (), 1)
+      << "The handler did not see a probe, so the counts below prove nothing.";
+
+  for (const guint batch : { 16383U, 16384U }) {
+    const gsize count = (gsize) batch * 4;
+    GstTensorMemory input, output;
+    void *in_data = NULL;
+
+    dims[0] = 4;
+    dims[1] = batch;
+    _SetDynamicInputMeta (&prop, dims);
+
+    /** Not ASSERT: the log handler above must still be removed. The input
+     *  starts 64 B past a page boundary, so it does not end on one either and
+     *  the batch 16384 input is wrapped rather than refused by the tail check. */
+    if (posix_memalign (&in_data, page, count * sizeof (float) + 128) != 0) {
+      ADD_FAILURE () << "Cannot allocate the batch " << batch << " input.";
+      break;
+    }
+    float *in = (float *) ((guint8 *) in_data + 64);
+    for (gsize k = 0; k < count; ++k)
+      in[k] = (float) (k % 97);
+    input.data = in;
+    input.size = count * sizeof (float);
+    output.data = NULL;
+    output.size = 0;
+
+    _input_line_count = 0;
+    _direct_input_count = 0;
+#ifdef NNSTREAMER_TEST_LITERT_WRAP_OBSERVER
+    _wrap_watched[0] = input.data;
+    _wrap_seen[0] = 0;
+#endif
+
+    EXPECT_EQ (sp->invoke (NULL, &prop, data, &input, &output), 0)
+        << "The dynamic invoke at batch " << batch << " failed.";
+#ifdef NNSTREAMER_TEST_LITERT_WRAP_OBSERVER
+    _wrap_watched[0] = NULL;
+    EXPECT_EQ (_wrap_seen[0], (batch == 16384U) ? 1 : 0)
+        << "Batch " << batch << ": invoke wrapped the input a different number "
+        << "of times than the logged decision says.";
+#endif
+    EXPECT_EQ (_input_line_count.load (), 1)
+        << "Batch " << batch << " did not log its input decision.";
+    EXPECT_EQ (_direct_input_count.load (), (batch == 16384U) ? 1 : 0)
+        << "Batch " << batch << " (" << input.size << " B) took the wrong side "
+        << "of the 262144 B gate.";
+
+    EXPECT_EQ (output.size, input.size);
+    if (output.data != NULL && output.size == input.size) {
+      for (gsize k = 0; k < count; ++k) {
+        if (((float *) output.data)[k] != in[k] + 1.0f) {
+          ADD_FAILURE () << "Batch " << batch << ": output " << k << " is "
+                         << ((float *) output.data)[k] << ", expected "
+                         << in[k] + 1.0f << ".";
+          break;
+        }
+      }
+    }
+
+    free (in_data);
+    g_free (output.data);
+  }
+
+  g_log_remove_handler (NULL, handler);
 
   gst_tensors_info_free (&prop.input_meta);
   gst_tensors_info_free (&prop.output_meta);
