@@ -43,6 +43,22 @@ LibTorch ships no pkg-config file. Unpack a LibTorch release, write a ```torch.p
 - subplugin name: 'tensorflow1-lite'
 - subplugin name: 'tensorflow2-lite'
 
+Custom properties (```custom=Key1:Value1,Key2:Value2```, keys are case-insensitive):
+- ```NumThreads```: the number of threads of the interpreter.
+- ```Delegate```: ```NNAPI```, ```GPU```, ```XNNPACK```, ```External``` or ```QNN```. ```External``` needs ```ExtDelegateLib``` (the path of the delegate library) and takes options with ```ExtDelegateKeyVal:key1#value1;key2#value2```. ```QNN``` takes ```QNNBackend``` (```HTP```, ```DSP``` or ```GPU```) and ```QNNPerformanceMode``` (```default```, ```highperformance``` or ```powersaver```).
+- ```CustomOp```: the path of a shared library registering the custom ops the model uses, for a model whose custom ops are not built into the TensorFlow Lite library, e.g., ```custom=CustomOp:./libmyops.so```; like every value here, the path cannot contain ```,``` or ```:```. The sub-plugin loads the library, calls its registerer with the op resolver before building the interpreter, and keeps the library loaded as long as the interpreter. The open fails if the library or the registerer cannot be found. One library is loaded: if ```CustomOp``` is given more than once, the last one is used (with a warning), so put every op the model needs in one library, or in a registerer that calls the others.
+- ```CustomOpRegisterer```: the registerer function to call in the ```CustomOp``` library. Default: ```nnstreamer_tflite_register_custom_ops```.
+
+A registerer is an ```extern "C"``` function with the signature of the ```custom_op_registerers``` of TensorFlow Lite Python, so a library written for those works unchanged with ```CustomOpRegisterer```:
+```cpp
+extern "C" void
+nnstreamer_tflite_register_custom_ops (tflite::MutableOpResolver *resolver)
+{
+  resolver->AddCustom ("MyOp", Register_MY_OP ());
+}
+```
+Build and link the library against the same TensorFlow Lite version as the sub-plugin. A reloaded model gets the custom ops of the same option again. Filters sharing a model (```shared-tensor-filter-key```) run it with the custom ops of the filter opened last, as they do with its delegate, so give them all the same ```CustomOp``` option: a filter whose model then fails to load (for example, without the library its custom ops need) can leave the others without a working interpreter. ```tests/nnstreamer_filter_tensorflow2_lite/tflite_custom_op.cc``` is a working example.
+
 The former ```tensorflow2-lite-custom``` subplugin, which used a custom tensorflow-lite binary, is removed (#4268); use ```tensorflow2-lite``` instead. Its meson option ```tflite2-custom-support``` is kept only so that existing build scripts passing it keep configuring. The option selects nothing, and ```-Dtflite2-custom-support=enabled``` is rejected at ```meson setup```. The option itself will be removed later (#4978), so drop it from build scripts.
 
 ### LiteRT
