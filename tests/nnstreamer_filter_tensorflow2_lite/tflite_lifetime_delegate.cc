@@ -39,6 +39,7 @@ TfLiteDelegate *tflite_plugin_create_delegate (const char *const *options_keys,
 void tflite_plugin_destroy_delegate (TfLiteDelegate *delegate);
 int nns_tflite_lifetime_delegate_get_count (const char *name);
 void nns_tflite_lifetime_delegate_reset (void);
+void nns_tflite_lifetime_delegate_refuse_create (int refuse);
 }
 
 /**
@@ -65,6 +66,7 @@ static int model_checks = 0;
 static int violations = 0;
 static int options_given = 0;
 static bool refuse_prepare = false;
+static bool refuse_create = false;
 
 /**
  * @brief Find an input of the node that points into the mmap-ed model.
@@ -206,8 +208,12 @@ TfLiteDelegate *
 tflite_plugin_create_delegate (const char *const *options_keys, const char *const *options_values,
     size_t num_options, void (*report_error) (const char *))
 {
-  lifetime_delegate_s *delegate = new lifetime_delegate_s ();
+  lifetime_delegate_s *delegate;
   (void) report_error;
+
+  if (refuse_create)
+    return nullptr;
+  delegate = new lifetime_delegate_s ();
 
   options_given = (int) num_options;
   refuse_prepare = false;
@@ -280,4 +286,14 @@ nns_tflite_lifetime_delegate_reset (void)
   violations = 0;
   options_given = 0;
   refuse_prepare = false;
+  refuse_create = false;
+}
+
+/**
+ * @brief Make the next delegate creations return no delegate, or stop doing so.
+ */
+void
+nns_tflite_lifetime_delegate_refuse_create (int refuse)
+{
+  refuse_create = (refuse != 0);
 }
