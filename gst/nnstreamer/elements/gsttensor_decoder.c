@@ -442,7 +442,9 @@ gst_tensordec_get_media_caps (GstTensorDecoder * self, const GstCaps * caps)
   GstTensorsConfig config;
   GstCaps *result = NULL;
 
-  if (gst_tensors_config_from_caps (&config, caps, TRUE)) {
+  /* Caps queries may pass non-fixed caps; answer ANY without parsing. */
+  if (gst_caps_is_fixed (caps)
+      && gst_tensors_config_from_caps (&config, caps, TRUE)) {
     result = gst_tensordec_get_media_caps_from_config (self, &config);
     gst_tensors_config_free (&config);
 
