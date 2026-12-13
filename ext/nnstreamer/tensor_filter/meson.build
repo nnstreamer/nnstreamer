@@ -246,7 +246,7 @@ if tflite2_support_is_available
     tflite2_compile_args += '-DTFLITE_NNAPI_DELEGATE_SUPPORTED'
   endif
 
-  ## external delegate
+  ## external delegate (the sub-plugin offers it if tflite has it, but loads the library by itself)
   if cxx.links('''
       #include "tensorflow/lite/delegates/external/external_delegate.h"
       TfLiteExternalDelegateOptions external_options = TfLiteExternalDelegateOptionsDefault ("");

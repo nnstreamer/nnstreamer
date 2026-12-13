@@ -461,6 +461,21 @@ TEST (nnstreamerFilterTensorFlow2Lite, suspend)
 #define LIFETIME_DELEGATE_LIB \
   "libnnstreamer_unittest_tflite_lifetime_delegate.so"
 
+#if !defined(__TIZEN__) && !defined(__ANDROID__)
+#define CHECK_ERROR_LOG 1
+
+/**
+ * @brief Log handler appending the messages to the GString given as user_data.
+ */
+static void
+_CollectLog (const gchar *domain, GLogLevelFlags level, const gchar *message, gpointer user_data)
+{
+  UNUSED (domain);
+  UNUSED (level);
+  g_string_append_printf ((GString *) user_data, "%s\n", message);
+}
+#endif
+
 /**
  * @brief Fixture with the external delegate checking the lifetime of the
  *        delegate and the model against the interpreter using them.
@@ -472,6 +487,7 @@ class nnstreamerFilterTensorFlow2LiteLifetime : public ::testing::Test
   gchar *lib_path;
   gchar *custom;
   int (*get_count) (const char *name);
+  void (*refuse_create) (int refuse);
   const GstTensorFilterFramework *sp;
 
   /**
@@ -487,6 +503,7 @@ class nnstreamerFilterTensorFlow2LiteLifetime : public ::testing::Test
     lib = NULL;
     custom = NULL;
     get_count = NULL;
+    refuse_create = NULL;
     lib_path = NULL;
 
 #ifndef TFLITE_EXTERNAL_DELEGATE_SUPPORTED
@@ -512,7 +529,8 @@ class nnstreamerFilterTensorFlow2LiteLifetime : public ::testing::Test
 
     get_count = (int (*) (const char *)) dlsym (lib, "nns_tflite_lifetime_delegate_get_count");
     reset = (void (*) (void)) dlsym (lib, "nns_tflite_lifetime_delegate_reset");
-    ASSERT_TRUE (get_count != NULL && reset != NULL);
+    refuse_create = (void (*) (int)) dlsym (lib, "nns_tflite_lifetime_delegate_refuse_create");
+    ASSERT_TRUE (get_count != NULL && reset != NULL && refuse_create != NULL);
     reset ();
 
     custom = g_strdup_printf ("Delegate:External,ExtDelegateLib:%s", lib_path);
@@ -544,6 +562,63 @@ class nnstreamerFilterTensorFlow2LiteLifetime : public ::testing::Test
     prop->num_models = 1;
     prop->custom_properties = custom_prop;
     prop->shared_tensor_filter_key = shared_key;
+  }
+
+  /**
+   * @brief Expect that the open fails with the given library for the given
+   *        reason, and that the valid library still works after that.
+   */
+  void expectOpenFailure (const gchar *bad_lib, const gchar *reason)
+  {
+    GstTensorFilterProperties prop;
+    const gchar *model_files[] = { NULL, NULL };
+    gchar *model_file;
+    void *data = NULL;
+
+    ASSERT_TRUE (_GetModelFilePath (&model_file, 4));
+    model_files[0] = model_file;
+
+    g_autofree gchar *bad_custom
+        = g_strdup_printf ("Delegate:External,ExtDelegateLib:%s", bad_lib);
+    fillProp (&prop, model_files, bad_custom, NULL);
+
+    for (int i = 0; i < 2; i++) {
+#ifdef CHECK_ERROR_LOG
+      GString *log = g_string_new (NULL);
+      guint handler = g_log_set_handler (NULL, G_LOG_LEVEL_CRITICAL, _CollectLog, log);
+#endif
+
+      EXPECT_NE (sp->open (&prop, &data), 0);
+      EXPECT_TRUE (data == NULL);
+
+#ifdef CHECK_ERROR_LOG
+      g_log_remove_handler (NULL, handler);
+      EXPECT_TRUE (strstr (log->str, reason) != NULL) << log->str;
+      g_string_free (log, TRUE);
+#else
+      UNUSED (reason);
+#endif
+    }
+    EXPECT_EQ (get_count ("live"), 0);
+
+    refuse_create (0);
+    fillProp (&prop, model_files, custom, NULL);
+    EXPECT_EQ (sp->open (&prop, &data), 0);
+    EXPECT_EQ (get_count ("live"), 1);
+    sp->close (&prop, &data);
+    EXPECT_EQ (get_count ("live"), 0);
+
+    g_free (model_file);
+  }
+
+  /**
+   * @brief Get the path of a library built next to the lifetime delegate.
+   */
+  gchar *getSiblingLib (const gchar *name)
+  {
+    g_autofree gchar *dir = g_path_get_dirname (lib_path);
+
+    return g_build_filename (dir, name, NULL);
   }
 };
 
@@ -887,6 +962,133 @@ TEST_F (nnstreamerFilterTensorFlow2LiteLifetime, extDelegateRefusesToApply_n)
     sp->close (&prop, &data);
 
   g_free (custom_fail);
+  g_free (model_file);
+}
+
+/**
+ * @brief The library must stay loaded for the delegate when only the sub-plugin loads it.
+ * @note The fixture holds the original library, so this case uses a copy of it.
+ */
+TEST_F (nnstreamerFilterTensorFlow2LiteLifetime, extDelegateLibStaysLoaded)
+{
+  GstTensorFilterProperties prop;
+  const gchar *model_files[] = { NULL, NULL };
+  g_autofree gchar *model_file = NULL;
+  g_autofree gchar *copied_lib = NULL;
+  g_autofree gchar *copied_custom = NULL;
+  g_autofree gchar *content = NULL;
+  gsize length;
+  void *copy, *data = NULL;
+  gint fd;
+
+  ASSERT_TRUE (_GetModelFilePath (&model_file, 0));
+  ASSERT_TRUE (g_file_get_contents (lib_path, &content, &length, NULL));
+  fd = g_file_open_tmp ("nnsdelegateXXXXXX.so", &copied_lib, NULL);
+  ASSERT_GE (fd, 0);
+  g_close (fd, NULL);
+  EXPECT_TRUE (g_file_set_contents (copied_lib, content, length, NULL));
+
+  copy = dlopen (copied_lib, RTLD_NOW | RTLD_LOCAL);
+  if (!copy) {
+    g_remove (copied_lib);
+    GTEST_SKIP () << "Cannot load a library from the temporary directory: " << dlerror ();
+  }
+  dlclose (copy);
+
+  model_files[0] = model_file;
+  copied_custom = g_strdup_printf ("Delegate:External,ExtDelegateLib:%s", copied_lib);
+  fillProp (&prop, model_files, copied_custom, NULL);
+
+  EXPECT_EQ (sp->open (&prop, &data), 0);
+  if (data) {
+    EXPECT_EQ (_ReloadModel (sp, &prop, data), 0);
+    sp->close (&prop, &data);
+  }
+  /* the fixture's library is another one */
+  EXPECT_EQ (get_count ("prepared"), 0);
+
+  g_remove (copied_lib);
+}
+
+/**
+ * @brief A delegate library that does not exist must fail the open.
+ */
+TEST_F (nnstreamerFilterTensorFlow2LiteLifetime, extDelegateLibMissing_n)
+{
+  expectOpenFailure ("/nonexistent/libdelegate.so",
+      "Failed to load the external delegate library: /nonexistent/libdelegate.so");
+}
+
+/**
+ * @brief A file that is not a shared library must fail the open.
+ */
+TEST_F (nnstreamerFilterTensorFlow2LiteLifetime, extDelegateLibNotLibrary_n)
+{
+  g_autofree gchar *not_a_lib = NULL;
+
+  ASSERT_TRUE (_GetModelFilePath (&not_a_lib, 4));
+  expectOpenFailure (not_a_lib, "Failed to load the external delegate library: ");
+}
+
+/**
+ * @brief A library without one of the two required symbols must fail the open.
+ */
+TEST_F (nnstreamerFilterTensorFlow2LiteLifetime, extDelegateLibWithoutSymbol_n)
+{
+  static const gchar *names[] = { "libnnstreamer_unittest_tflite_no_create_delegate.so",
+    "libnnstreamer_unittest_tflite_no_destroy_delegate.so" };
+
+  for (guint i = 0; i < G_N_ELEMENTS (names); i++) {
+    g_autofree gchar *partial_lib = getSiblingLib (names[i]);
+
+    ASSERT_TRUE (g_file_test (partial_lib, G_FILE_TEST_EXISTS)) << partial_lib;
+    expectOpenFailure (partial_lib, "does not provide both");
+  }
+}
+
+/**
+ * @brief A library that creates no delegate must fail the open.
+ */
+TEST_F (nnstreamerFilterTensorFlow2LiteLifetime, extDelegateCreatesNothing_n)
+{
+  refuse_create (1);
+  expectOpenFailure (lib_path, "failed to create a delegate");
+}
+
+/**
+ * @brief A reload that gets no delegate fails and keeps the loaded model, and the next one works.
+ */
+TEST_F (nnstreamerFilterTensorFlow2LiteLifetime, reloadCreatesNoDelegate_n)
+{
+  GstTensorFilterProperties prop;
+  const gchar *model_files[] = { NULL, NULL };
+  gchar *model_file;
+  void *data = NULL;
+
+  ASSERT_TRUE (_GetModelFilePath (&model_file, 0));
+  model_files[0] = model_file;
+  fillProp (&prop, model_files, custom, NULL);
+
+  ASSERT_EQ (sp->open (&prop, &data), 0);
+  EXPECT_EQ (get_count ("prepared"), 1);
+
+  refuse_create (1);
+  EXPECT_NE (_ReloadModel (sp, &prop, data), 0);
+  EXPECT_EQ (get_count ("prepared"), 1);
+  EXPECT_EQ (get_count ("freed"), 0);
+  EXPECT_EQ (get_count ("live"), 1);
+
+  refuse_create (0);
+  EXPECT_EQ (_ReloadModel (sp, &prop, data), 0);
+  EXPECT_EQ (get_count ("prepared"), 2);
+  EXPECT_EQ (get_count ("freed"), 1);
+  EXPECT_EQ (get_count ("live"), 1);
+
+  sp->close (&prop, &data);
+  EXPECT_EQ (get_count ("freed"), 2);
+  EXPECT_EQ (get_count ("live"), 0);
+  EXPECT_EQ (get_count ("violations"), 0);
+
   g_free (model_file);
 }
 

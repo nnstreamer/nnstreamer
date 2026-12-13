@@ -641,6 +641,16 @@ if gtest_dep.found()
 
   # tensorflow2-lite unittest
   if tflite2_support_is_available
+    foreach missing : ['create', 'destroy']
+      shared_library('nnstreamer_unittest_tflite_no_@0@_delegate'.format(missing),
+        join_paths('nnstreamer_filter_tensorflow2_lite', 'tflite_partial_delegate.cc'),
+        dependencies: [tflite2_support_deps, tflite2_extra_dep],
+        cpp_args: missing == 'create' ? ['-DPARTIAL_DELEGATE_NO_CREATE'] : [],
+        install: get_option('install-test'),
+        install_dir: unittest_install_dir
+      )
+    endforeach
+
     shared_library('nnstreamer_unittest_tflite_lifetime_delegate',
       join_paths('nnstreamer_filter_tensorflow2_lite', 'tflite_lifetime_delegate.cc'),
       dependencies: [tflite2_support_deps, tflite2_extra_dep],
