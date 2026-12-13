@@ -267,18 +267,25 @@ lifedec_set_option_thread (gpointer element)
   return NULL;
 }
 
-/** @brief Thread body running a sink-to-src caps transform of the decoder */
-static gpointer
-lifedec_caps_thread (gpointer element)
+/** @brief Run a sink-to-src caps transform of @a element with @a caps_str */
+static GstCaps *
+lifedec_transform_caps (GstElement *element, const gchar *caps_str)
 {
   GstBaseTransform *trans = GST_BASE_TRANSFORM (element);
-  GstCaps *caps = gst_caps_from_string (LIFEDEC_CAPS);
+  GstCaps *caps = gst_caps_from_string (caps_str);
   GstCaps *result;
 
   result = GST_BASE_TRANSFORM_GET_CLASS (trans)->transform_caps (
       trans, GST_PAD_SINK, caps, NULL);
   gst_caps_unref (caps);
   return result;
+}
+
+/** @brief Thread body running a sink-to-src caps transform of the decoder */
+static gpointer
+lifedec_caps_thread (gpointer element)
+{
+  return lifedec_transform_caps ((GstElement *) element, LIFEDEC_CAPS);
 }
 
 /** @brief Thread body pushing one 4-byte tensor into the harness */
@@ -305,6 +312,19 @@ lifedec_harness_new (void)
   gst_object_unref (dec);
   gst_harness_set_src_caps_str (h, LIFEDEC_CAPS);
   return h;
+}
+
+/** @brief Make a tensor_decoder in lifedec mode and reset its counters */
+static GstElement *
+lifedec_decoder_new (void)
+{
+  GstElement *dec = gst_element_factory_make ("tensor_decoder", NULL);
+
+  if (dec) {
+    g_object_set (dec, "mode", "lifedec", NULL);
+    lifedec_reset ();
+  }
+  return dec;
 }
 
 /**
@@ -774,6 +794,113 @@ TEST_F (tensorDecoderPluginData, optionSetBeforeNegotiation)
   g_object_set (dec, "option1", "any", NULL);
   EXPECT_EQ (lifedec.inits, 2U);
   EXPECT_EQ (lifedec.caps_calls, 0U);
+
+  gst_object_unref (dec);
+}
+
+/** @brief Count log messages reporting that tensor caps are not fixed */
+static void
+_count_not_fixed (const gchar *domain, GLogLevelFlags level,
+    const gchar *message, gpointer user_data)
+{
+  guint *count = (guint *) user_data;
+
+  (void) domain;
+  (void) level;
+  if (message && g_strstr_len (message, -1, "GstCaps is not fixed"))
+    (*count)++;
+}
+
+/** @brief Transform @a caps and count "GstCaps is not fixed" warnings */
+static GstCaps *
+lifedec_caps_with_warnings (GstElement *dec, const gchar *caps, guint *count)
+{
+  GstCaps *result;
+  guint id;
+
+  *count = 0;
+  id = g_log_set_handler (NULL, G_LOG_LEVEL_WARNING, _count_not_fixed, count);
+  result = lifedec_transform_caps (dec, caps);
+  g_log_remove_handler (NULL, id);
+  return result;
+}
+
+/**
+ * @brief Fixed tensor caps still parse the config and reach the sub-plugin
+ */
+TEST_F (tensorDecoderPluginData, capsQueryFixedParsesConfig)
+{
+  GstElement *dec = lifedec_decoder_new ();
+  GstCaps *result;
+  guint count = 0;
+  ASSERT_TRUE (dec != NULL);
+
+  result = lifedec_caps_with_warnings (dec, LIFEDEC_CAPS, &count);
+
+  EXPECT_EQ (lifedec.caps_calls, 1U);
+#if !defined(__TIZEN__) && !defined(__ANDROID__)
+  EXPECT_EQ (count, 0U);
+#endif
+  ASSERT_TRUE (result != NULL);
+  EXPECT_FALSE (gst_caps_is_any (result));
+  gst_caps_unref (result);
+
+  gst_object_unref (dec);
+}
+
+/**
+ * @brief Non-fixed tensor caps fall back to ANY without parsing or warning
+ */
+TEST_F (tensorDecoderPluginData, capsQueryNonFixedReturnsAny_n)
+{
+  const gchar *non_fixed[] = {
+    "other/tensor; other/tensors; other/tensors,format=flexible",
+    "other/tensors,format=static,num_tensors=1,"
+    "framerate=[0/1,2147483647/1]",
+  };
+  GstElement *dec = lifedec_decoder_new ();
+  guint i;
+  ASSERT_TRUE (dec != NULL);
+
+  for (i = 0; i < G_N_ELEMENTS (non_fixed); i++) {
+    GstCaps *result;
+    guint count = 0;
+
+    result = lifedec_caps_with_warnings (dec, non_fixed[i], &count);
+
+    EXPECT_EQ (lifedec.caps_calls, 0U) << non_fixed[i];
+#if !defined(__TIZEN__) && !defined(__ANDROID__)
+    EXPECT_EQ (count, 0U) << non_fixed[i];
+#endif
+    EXPECT_TRUE (result != NULL) << non_fixed[i];
+    if (result != NULL) {
+      EXPECT_TRUE (gst_caps_is_any (result));
+      gst_caps_unref (result);
+    }
+  }
+
+  gst_object_unref (dec);
+}
+
+/**
+ * @brief Fixed non-tensor caps fall back to ANY without reaching the sub-plugin
+ */
+TEST_F (tensorDecoderPluginData, capsQueryFixedNonTensorReturnsAny_n)
+{
+  GstElement *dec = lifedec_decoder_new ();
+  GstCaps *result;
+  guint count = 0;
+  ASSERT_TRUE (dec != NULL);
+
+  result = lifedec_caps_with_warnings (dec, "application/octet-stream", &count);
+
+  EXPECT_EQ (lifedec.caps_calls, 0U);
+#if !defined(__TIZEN__) && !defined(__ANDROID__)
+  EXPECT_EQ (count, 0U);
+#endif
+  ASSERT_TRUE (result != NULL);
+  EXPECT_TRUE (gst_caps_is_any (result));
+  gst_caps_unref (result);
 
   gst_object_unref (dec);
 }
