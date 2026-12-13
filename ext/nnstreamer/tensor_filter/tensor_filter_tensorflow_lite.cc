@@ -31,6 +31,7 @@
 #include <stdexcept>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 #include <nnstreamer_conf.h>
 #include <nnstreamer_cppplugin_api_filter.hh>
@@ -81,11 +82,7 @@
 #endif
 
 #ifdef TFLITE_EXTERNAL_DELEGATE_SUPPORTED
-#ifdef USE_TENSORFLOW2_HEADER_PATH
-#include <tensorflow2/lite/delegates/external/external_delegate.h>
-#else
-#include <tensorflow/lite/delegates/external/external_delegate.h>
-#endif
+#include <dlfcn.h>
 #endif
 
 #ifdef TFLITE_QNN_DELEGATE_SUPPORTED
@@ -571,9 +568,33 @@ TFLiteInterpreter::loadModel (int num_threads, tflite_delegate_e delegate_e)
     case TFLITE_DELEGATE_EXTERNAL:
       {
 #ifdef TFLITE_EXTERNAL_DELEGATE_SUPPORTED
-        TfLiteExternalDelegateOptions options;
+        /**
+         * Do not use TfLiteExternalDelegateCreate (): if the library gives no delegate,
+         * it returns an uninitialized one (TF-Lite releases up to 2.21, at least).
+         * RTLD_NODELETE keeps the library for the delegate after its handle is closed.
+         */
+        typedef TfLiteDelegate *(*create_f) (const char *const *keys,
+            const char *const *values, size_t num, void (*report_error) (const char *));
+        typedef void (*destroy_f) (TfLiteDelegate *);
+        std::vector<const char *> keys, values;
 
-        options = TfLiteExternalDelegateOptionsDefault (ext_delegate_path);
+        void *lib = dlopen (ext_delegate_path, RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
+        if (!lib) {
+          ml_loge ("Failed to load the external delegate library: %s", dlerror ());
+          return -2;
+        }
+
+        create_f create = reinterpret_cast<create_f> (
+            dlsym (lib, "tflite_plugin_create_delegate"));
+        destroy_f destroy = reinterpret_cast<destroy_f> (
+            dlsym (lib, "tflite_plugin_destroy_delegate"));
+        dlclose (lib);
+
+        if (!create || !destroy) {
+          ml_loge ("The external delegate library '%s' does not provide both tflite_plugin_create_delegate () and tflite_plugin_destroy_delegate ().",
+              ext_delegate_path);
+          return -2;
+        }
 
         /* Add optional key values to delegate configuration */
         if (ext_delegate_kv_table) {
@@ -582,16 +603,20 @@ TFLiteInterpreter::loadModel (int num_threads, tflite_delegate_e delegate_e)
           gchar *key, *value;
 
           g_hash_table_iter_init (&iter, table);
-          while (g_hash_table_iter_next (&iter, (gpointer *) &key, (gpointer *) &value))
-            options.insert (&options, key, value);
+          while (g_hash_table_iter_next (&iter, (gpointer *) &key, (gpointer *) &value)) {
+            keys.push_back (key);
+            values.push_back (value);
+          }
         }
 
-        delegate = TfLiteExternalDelegateCreate (&options);
-        void (*deleter) (TfLiteDelegate *) = [] (TfLiteDelegate *delegate_) {
-          TfLiteExternalDelegateDelete (delegate_);
-        };
+        delegate = create (keys.data (), values.data (), keys.size (), nullptr);
+        if (!delegate) {
+          ml_loge ("The external delegate library '%s' failed to create a delegate.",
+              ext_delegate_path);
+          return -2;
+        }
 
-        setDelegate (delegate, deleter);
+        setDelegate (delegate, destroy);
 #else
         ml_logw ("NNStreamer was built without external delegate. Given delegate option external is ignored.");
 #endif

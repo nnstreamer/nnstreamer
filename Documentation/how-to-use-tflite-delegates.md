@@ -158,7 +158,7 @@ The same string is passed as the `custom` option of the ML API (see below).
 | `Delegate:QNN` without a valid `QNNBackend`, with the QNN delegate built in | The model fails to open (`Please set proper QNN Backend option`). |
 | The delegate cannot be applied to the model, for example the GPU delegate without a usable OpenCL driver | `Failed to apply delegate`, and the model fails to open: the pipeline does not start, or the ML API call returns `ML_ERROR_STREAMS_PIPE`. The sub-plugin does not retry on the CPU; to fall back, open the model again without the delegate. |
 | `Delegate:NNAPI` where the system has no NNAPI (e.g., Linux) | With TensorFlow Lite 2.15 the model opens and runs on the CPU, without a warning. |
-| `ExtDelegateLib` names a library that cannot be loaded | Make sure the path is right: with TensorFlow Lite 2.15 the process crashes in `ModifyGraphWithDelegate ()` when the model is opened. |
+| `ExtDelegateLib` names a library that cannot be loaded, lacks `tflite_plugin_create_delegate ()` or `tflite_plugin_destroy_delegate ()`, or creates no delegate (e.g., because its device is missing) | An error with the path of the library, and the model fails to open as above. With `is-updatable=true`, a reload that gets no delegate fails and the loaded model stays in use. |
 | The delegate supports only some operations of the model | TensorFlow Lite gives the supported part of the graph to the delegate and runs the rest on the CPU. |
 
 With `Delegate:XNNPACK`, input and output tensors are copied to and from the
