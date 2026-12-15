@@ -146,6 +146,20 @@ gstTest "--gst-plugin-path=${PATH_TO_PLUGIN} videotestsrc pattern=2 num-buffers=
 videoconvert ! video/x-raw,format=RGB,width=8,height=4 ! tensor_converter ! \
 tensor_transform mode=arithmetic option=per-channel:true@0,add:255@5 ! fakesink sync=true" 10_n 0 1 $PERFORMANCE
 
+# The comparator must reject two empty streams and a NaN after a valid result.
+python3 checkResult.py arithmetic /dev/null /dev/null 4 4 f f add 1 0
+test "$?" -eq 10
+testResult $? 11_n "Reject empty arithmetic streams" 0 1
+
+python3 -c 'import struct
+with open("input.log", "wb") as f:
+    f.write(struct.pack("ff", 1, 2))
+with open("output.log", "wb") as f:
+    f.write(struct.pack("ff", 2, float("nan")))'
+python3 checkResult.py arithmetic input.log output.log 4 4 f f add 1 0
+test "$?" -eq 20
+testResult $? 12_n "Reject NaN in arithmetic output" 0 1
+
 rm *.log *.bmp *.png *.golden *.raw *.dat
 
 report
