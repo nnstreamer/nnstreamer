@@ -35,6 +35,8 @@ def get_value(val, unpack_format):
 # @brief Auxiliary function to check args of test_arithmetic
 #
 def _check_args(lena, typeasize, lenb, typebsize):
+    if not lena or not lenb:
+        return False
     if (0 < (lena % typeasize)) or (0 < (lenb % typebsize)):
         return False
     if (lena // typeasize) != (lenb // typebsize):
@@ -57,11 +59,8 @@ def _check_diff(mode, va, vb, val1, val2):
     else:
         return False
 
-    diff = ret - vb
-    if abs(diff) > 0.01:
-        return False
-    else:
-        return True
+    # A NaN is unordered, so testing only for a difference above 0.01 misses it.
+    return ret == vb or abs(ret - vb) <= 0.01
 
 
 ##
