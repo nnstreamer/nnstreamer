@@ -459,7 +459,7 @@ jobs:
       run: |
         export GST_PLUGIN_PATH="$(pwd)/build/gst"
         export NNSTREAMER_CONF="$(pwd)/build/nnstreamer-test.ini"
-        for mode in clamp stand transpose; do
+        for mode in clamp stand transpose padding; do
           (
             cd "tests/transform_${mode}"
             /usr/bin/python3 generateTest.py
