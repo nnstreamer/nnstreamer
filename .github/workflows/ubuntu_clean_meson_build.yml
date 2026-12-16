@@ -406,6 +406,24 @@ jobs:
           exit 1
         fi
 
+    # The core converter suite needs the system Python's NumPy for its rank 5 and 6 inputs.
+    - name: SSAT run on tensor converter
+      if: env.rebuild == '1' && matrix.os == 'ubuntu-22.04'
+      timeout-minutes: 5
+      run: |
+        export GST_PLUGIN_PATH="${GITHUB_WORKSPACE}/build/gst"
+        export NNSTREAMER_CONF="${GITHUB_WORKSPACE}/build/nnstreamer-test.ini"
+        summary="${RUNNER_TEMP}/tensor-converter-summary.txt"
+        rm -f "$summary"
+        cd tests/nnstreamer_converter || exit 1
+        /usr/bin/python3 generateGoldenTestResult.py
+        /usr/bin/python3 generateTest.py
+        SKIPGEN=YES ssat -n -p=1 --summary "$summary"
+        if [[ ! $(cat "$summary") =~ ^passed=[1-9][0-9]*,\ failed=0,\ ignored=0$ ]]; then
+          echo "::error::Tensor converter SSAT cases did not run successfully."
+          exit 1
+        fi
+
     # SSAT discards what valgrind prints, so VALGRIND_OPTS sends each run to a log
     # of its own and asks for the leak stacks the checker judges. A child that is
     # forked to exec something else - the plugin scanner - would otherwise open a
