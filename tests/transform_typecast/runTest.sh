@@ -180,6 +180,12 @@ gstTest "--gst-plugin-path=${PATH_TO_PLUGIN} videotestsrc num-buffers=3 ! video/
 gstTest "--gst-plugin-path=${PATH_TO_PLUGIN} videotestsrc num-buffers=3 ! video/x-raw,format=RGB,width=4,height=4 ! tensor_converter ! tensor_transform ! fakesink" 25_n 0 1 $PERFORMANCE
 gstTest "--gst-plugin-path=${PATH_TO_PLUGIN} videotestsrc num-buffers=3 ! video/x-raw,format=RGB,width=4,height=4 ! tensor_converter ! tensor_transform mode=typecast ! fakesink" 26_n 0 1 $PERFORMANCE
 
+# Reject empty input and output even when their element counts match.
+: > typecast_empty.log
+python3 checkResult.py typecast typecast_empty.log typecast_empty.log uint8 1 B uint32 4 I
+test "$?" -eq 10
+testResult $? 27_n "Reject empty typecast data" 0 1
+
 rm *.log *.bmp *.png *.golden *.raw *.dat
 
 report
