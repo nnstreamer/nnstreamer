@@ -11,6 +11,7 @@
 # @date 20 Jul 2018
 # @bug No known bugs
 
+import math
 import os
 import sys
 import struct
@@ -26,7 +27,7 @@ def test_standardization(fna, fnb, typeasize, typebsize, typeapack, typebpack):
     lena = len(fna)
     lenb = len(fnb)
 
-    if (0 < (lena % typeasize)) or (0 < (lenb % typebsize)):
+    if not lena or not lenb or lena % typeasize or lenb % typebsize:
         return 10
     num = lena // typeasize
     if num != (lenb // typebsize):
@@ -36,7 +37,7 @@ def test_standardization(fna, fnb, typeasize, typebsize, typeapack, typebpack):
         vala = struct.unpack(typeapack, fna[x * typeasize: x * typeasize + typeasize])[0]
         valb = struct.unpack(typebpack, fnb[x * typebsize: x * typebsize + typebsize])[0]
         diff = vala - valb
-        if diff > 0.00001 or diff < -0.00001:
+        if not math.isfinite(diff) or abs(diff) > 0.00001:
             return 20
     return 0
 

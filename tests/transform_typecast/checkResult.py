@@ -38,7 +38,7 @@ def compare_int(a, b, maskb):
 # @brief Auxiliary function to check args of test_typecast
 #
 def _check_args(lena, typeasize, lenb, typebsize):
-    if (0 < (lena % typeasize)) or (0 < (lenb % typebsize)):
+    if not lena or not lenb or lena % typeasize or lenb % typebsize:
         return False
     if (lena // typeasize) != (lenb // typebsize):
         return False
