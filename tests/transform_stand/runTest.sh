@@ -56,6 +56,24 @@ python3 checkResult.py standardization test_03.dat.golden result_03.log 4 4 f f 
 
 testResult $? 1 "Golden test comparison 4" 0 1
 
+# An empty pair has no samples to compare.
+: > stand_empty.log
+python3 checkResult.py standardization stand_empty.log stand_empty.log 4 4 f f
+test "$?" -eq 10
+testResult $? 5_n "Reject empty standardization data" 0 1
+
+# Keep the size and first sample valid to exercise the comparison loop.
+python3 - <<'PY'
+import struct
+from pathlib import Path
+
+Path('stand_ref.log').write_bytes(struct.pack('2f', 1.0, 2.0))
+Path('stand_nan.log').write_bytes(struct.pack('2f', 1.0, float('nan')))
+PY
+python3 checkResult.py standardization stand_ref.log stand_nan.log 4 4 f f
+test "$?" -eq 20
+testResult $? 6_n "Reject NaN in standardized output" 0 1
+
 rm *.log *.bmp *.png *.golden *.raw *.dat
 
 report
