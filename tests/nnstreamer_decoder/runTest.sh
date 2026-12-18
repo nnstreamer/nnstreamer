@@ -131,6 +131,27 @@ testResult $? 11-1 "Golden Test 11-1 comparison" 0 1
 gstTest "--gst-plugin-path=${PATH_TO_PLUGIN} videotestsrc num-buffers=1 ! video/x-raw, width=642, height=4, framerate=5/1, format=RGB ! tensor_converter ! tensor_decoder mode=direct_video ! video/x-raw, format=RGB ! fakesink" 11-2 0 0 $PERFORMANCE
 gstTest "--gst-plugin-path=${PATH_TO_PLUGIN} videotestsrc num-buffers=1 ! video/x-raw, width=642, height=4, framerate=5/1, format=RGB ! tensor_converter ! tensor_decoder mode=direct_video ! video/x-raw, format=I420 ! fakesink" 11-3_n 0 1 $PERFORMANCE
 
+# Two 1-pixel RGB rows occupy eight bytes including padding. Equal file
+# sizes alone cannot detect a short frame or extra data after the frame.
+printf 'abc0def' > testcase12.raw
+python3 checkResult.py testcase12.raw testcase12.raw RGB 1 2
+test "$?" -eq 3
+testResult $? 12-1 "Reject a missing final padding byte" 0 1
+
+python3 checkResult.py testcase12.raw testcase12.raw RGB 1 1
+test "$?" -eq 3
+testResult $? 12-2 "Reject data after the frame" 0 1
+
+python3 checkResult.py testcase12.raw testcase12.raw RGB 1 3
+test "$?" -eq 3
+testResult $? 12-3 "Reject missing pixels before indexing the frame" 0 1
+
+# The padding bytes themselves need not match.
+printf 'abc0def0' > testcase12.raw
+printf 'abc1def2' > testcase12_other.raw
+python3 checkResult.py testcase12.raw testcase12_other.raw RGB 1 2
+testResult $? 12-4 "Ignore differences in row padding" 0 1
+
 # Test all supported video formats of direct video
 function video_format_test() {
     gstTest "--gst-plugin-path=${PATH_TO_PLUGIN} videotestsrc num-buffers=1 ! videoconvert ! videoscale ! video/x-raw,format=${1},width=640,height=480,framerate=0/1 ! filesink location=\"testcase09_${1}.golden.raw\" sync=true" "Generate golden test for ${1}" 0 0 $PERFORMANCE
