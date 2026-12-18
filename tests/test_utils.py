@@ -93,11 +93,12 @@ def compare_video_frame(file1, file2, colorspace, width, height):
         print("Please check format. Your format: " + colorspace)
         return 2
 
-    if len1 != len2:
-        print("Failed to compare file size, file1 len: " + str(len1) + " file2 len:" + str(len2))
+    padded = (4 - (channel * width) % 4) % 4
+    expected = (channel * width + padded) * height
+    if len1 != expected or len2 != expected:
+        print("Expected {} bytes per frame, got {} and {}".format(expected, len1, len2))
         return 3
 
-    padded = (4 - (channel * width) % 4) % 4
     ptr = 0
     for h in range(0, height):
         for w in range(0, width):
