@@ -194,6 +194,60 @@ TEST_F (tensorDecoderImageLabeling, decodeMaxLabel)
 }
 
 /**
+ * @brief CRLF and LF delimit labels without changing their indices or spaces.
+ */
+TEST_F (tensorDecoderImageLabeling, decodeMixedLineEndings)
+{
+  GstTensorsConfig config;
+  float scores[NUM_LABELS];
+  gchar *label;
+
+  ASSERT_TRUE (
+      g_file_set_contents (label_file, "background\n\r\n cat \r\ndog\r\n", -1, NULL));
+  ASSERT_TRUE (decoder->setOption (&pdata, 0, label_file));
+  setConfig (&config, _NNS_FLOAT32, NUM_LABELS);
+
+  fillScores ((guint8 *) scores, _NNS_FLOAT32, NUM_LABELS, 2);
+  EXPECT_EQ (decode (&config, scores, &label), GST_FLOW_OK);
+  EXPECT_STREQ (label, " cat ");
+  g_free (label);
+
+  fillScores ((guint8 *) scores, _NNS_FLOAT32, NUM_LABELS, 3);
+  EXPECT_EQ (decode (&config, scores, &label), GST_FLOW_OK);
+  EXPECT_STREQ (label, "dog");
+  g_free (label);
+  gst_tensors_config_free (&config);
+}
+
+/**
+ * @brief A blank CRLF line cannot supply a label for the winning score.
+ */
+TEST_F (tensorDecoderImageLabeling, decodeBlankCrlfLabel_n)
+{
+  GstTensorsConfig config;
+  float scores[] = { 0.1f, 0.9f, 0.0f };
+  gchar *label;
+
+  ASSERT_TRUE (g_file_set_contents (label_file, "cat\r\n\r\ndog\r\n", -1, NULL));
+  ASSERT_TRUE (decoder->setOption (&pdata, 0, label_file));
+  setConfig (&config, _NNS_FLOAT32, G_N_ELEMENTS (scores));
+
+  EXPECT_EQ (decode (&config, scores, &label), GST_FLOW_ERROR);
+  EXPECT_TRUE (label == NULL);
+  g_free (label);
+  gst_tensors_config_free (&config);
+}
+
+/**
+ * @brief A file containing only CRLF has no labels, just like a single LF.
+ */
+TEST_F (tensorDecoderImageLabeling, setOptionOnlyCrlf_n)
+{
+  ASSERT_TRUE (g_file_set_contents (label_file, "\r\n", -1, NULL));
+  EXPECT_FALSE (decoder->setOption (&pdata, 0, label_file));
+}
+
+/**
  * @brief More scores than labels decode as long as the best score has a label.
  */
 TEST_F (tensorDecoderImageLabeling, decodeMoreScoresBestHasLabel)

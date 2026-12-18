@@ -28,8 +28,7 @@ loadImageLabels (const char *label_path, imglabel_t * l)
   GError *err = NULL;
   gchar **_labels;
   gchar *contents = NULL;
-  gsize len = 0;
-  guint i;
+  gsize len = 0, written = 0, i;
 
   _free_labels (l);
 
@@ -40,8 +39,15 @@ loadImageLabels (const char *label_path, imglabel_t * l)
     return;
   }
 
-  if (len > 0 && contents[len - 1] == '\n')
-    contents[len - 1] = '\0';
+  /* Normalize CRLF without trimming label whitespace or skipping empty lines. */
+  for (i = 0; i < len; i++) {
+    if (contents[i] == '\r' && contents[i + 1] == '\n')
+      continue;
+    contents[written++] = contents[i];
+  }
+  if (written > 0 && contents[written - 1] == '\n')
+    written--;
+  contents[written] = '\0';
 
   _labels = g_strsplit (contents, "\n", -1);
   l->total_labels = g_strv_length (_labels);
