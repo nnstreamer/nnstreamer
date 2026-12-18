@@ -6084,6 +6084,56 @@ TEST (testTensorTransform, arithmeticPerChannelAccel)
 }
 
 /**
+ * @brief An operator needs a comma even after an exponent or a channel index.
+ */
+TEST (testTensorTransform, arithmeticMissingComma_n)
+{
+  const gchar *options[] = {
+    "add:1mul:2",
+    "mul:1e-2div:3",
+    "per-channel:true@0,add:1@0mul:2@1",
+  };
+
+  for (const gchar *option : options) {
+    GstHarness *h = gst_harness_new ("tensor_transform");
+    gchar *str = NULL;
+
+    ASSERT_NE (h, nullptr);
+    g_object_set (h->element, "mode", GTT_ARITHMETIC, "option", option, NULL);
+    g_object_get (h->element, "option", &str, NULL);
+    EXPECT_EQ (str, nullptr) << option;
+    g_free (str);
+    gst_harness_teardown (h);
+  }
+}
+
+/**
+ * @brief A malformed replacement must keep both operators of the previous option.
+ */
+TEST (testTensorTransform, arithmeticMissingCommaUpdate_n)
+{
+  GstHarness *h = _new_transform_static_harness (
+      GTT_ARITHMETIC, "add:2,mul:3", FALSE, _NNS_UINT8, "1", FALSE);
+  gchar *str = NULL;
+  GstBuffer *out;
+  guint8 result = 0;
+
+  ASSERT_NE (h, nullptr);
+  g_object_set (h->element, "option", "add:4mul:2", NULL);
+  g_object_get (h->element, "option", &str, NULL);
+  EXPECT_STREQ (str, "add:2,mul:3");
+  g_free (str);
+
+  ASSERT_EQ (_push_tensor_of_size (h, 1), GST_FLOW_OK);
+  out = gst_harness_pull (h);
+  ASSERT_NE (out, nullptr);
+  EXPECT_EQ (gst_buffer_extract (out, 0, &result, 1), 1U);
+  EXPECT_EQ (result, 9U); /* (1 + 2) * 3 */
+  gst_buffer_unref (out);
+  gst_harness_teardown (h);
+}
+
+/**
  * @brief Configure tensor_transform for the per-channel arithmetic tests.
  */
 static GstHarness *

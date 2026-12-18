@@ -75,9 +75,10 @@ GST_DEBUG_CATEGORY_STATIC (gst_tensor_transform_debug);
     "((([-+]?[0-9]*\\.?[0-9]+([eE][-+]?[0-9]+)?)))$"
 #define REGEX_PADDING_OPTION "^(left|right|top|bottom|front|back):\\d+"\
     "(,(left|right|top|bottom|front|back):\\d+)*(,layout:(NCHW|NHWC))?$"
+/* Each operator ends at a comma or at the end of the option. */
 #define REGEX_ARITH_OPTION "^(typecast:([u]?int(8|16|32|64)|float(16|32|64)),)?"\
     "(per-channel:(false|true@(0*([0-9]|1[0-5]))),)?"\
-    "(((add|mul|div)(:([-+]?[0-9]*\\.?[0-9]+([eE][-+]?[0-9]+)?))+(@[0-9]+)?)(,|))+$"
+    "(((add|mul|div)(:([-+]?[0-9]*\\.?[0-9]+([eE][-+]?[0-9]+)?))+(@[0-9]+)?)(,|$))+$"
 
 #define REGEX_ARITH_OPTION_TYPECAST "(typecast:([u]?int(8|16|32|64)|float(16|32|64)))"
 
