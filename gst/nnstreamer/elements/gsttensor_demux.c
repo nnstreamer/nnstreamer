@@ -815,7 +815,32 @@ gst_tensor_demux_tensorpick_is_equal (GList * a, GList * b)
 }
 
 /**
- * @brief Get property (gst element vmethod)
+ * @brief Check the index syntax of one pad before committing tensorpick.
+ * The number of available tensors is checked when processing the input.
+ */
+static gboolean
+gst_tensor_demux_valid_selection (const gchar * selection)
+{
+  gchar **indices = g_strsplit_set (selection, ":+", -1);
+  gboolean valid = indices[0] != NULL;
+  guint i;
+
+  for (i = 0; indices[i] != NULL; i++) {
+    guint64 index;
+
+    if (!g_ascii_string_to_unsigned (g_strstrip (indices[i]), 10, 0, G_MAXUINT,
+            &index, NULL)) {
+      valid = FALSE;
+      break;
+    }
+  }
+
+  g_strfreev (indices);
+  return valid;
+}
+
+/**
+ * @brief Set property (gst element vmethod)
  */
 static void
 gst_tensor_demux_set_property (GObject * object, guint prop_id,
@@ -823,6 +848,7 @@ gst_tensor_demux_set_property (GObject * object, guint prop_id,
 {
   GstTensorDemux *filter = GST_TENSOR_DEMUX (object);
   gboolean refused = FALSE;
+  gboolean invalid = FALSE;
 
   GST_OBJECT_LOCK (filter);
   switch (prop_id) {
@@ -838,10 +864,20 @@ gst_tensor_demux_set_property (GObject * object, guint prop_id,
       GList *tensorpick = NULL;
 
       for (i = 0; i < num; i++) {
-        gchar *tmp = g_strstrip (g_strdup (strv[i]));
-        tensorpick = g_list_append (tensorpick, tmp);
+        gchar *tmp = g_strstrip (strv[i]);
+
+        if (!gst_tensor_demux_valid_selection (tmp)) {
+          invalid = TRUE;
+          break;
+        }
+        tensorpick = g_list_append (tensorpick, g_strdup (tmp));
       }
       g_strfreev (strv);
+
+      if (invalid) {
+        g_list_free_full (tensorpick, g_free);
+        break;
+      }
 
       if (filter->tensorpick_locked) {
         refused = !gst_tensor_demux_tensorpick_is_equal (filter->tensorpick,
@@ -860,7 +896,11 @@ gst_tensor_demux_set_property (GObject * object, guint prop_id,
   }
   GST_OBJECT_UNLOCK (filter);
 
-  if (refused) {
+  if (invalid) {
+    GST_ELEMENT_WARNING (filter, RESOURCE, SETTINGS,
+        ("Invalid tensor index in %s.", pspec->name),
+        ("Use unsigned decimal indices separated by ':' or '+' within a pad."));
+  } else if (refused) {
     GST_ELEMENT_WARNING (filter, RESOURCE, SETTINGS,
         ("Cannot change %s while the stream is running.", pspec->name),
         ("Take the element to READY and set it again."));

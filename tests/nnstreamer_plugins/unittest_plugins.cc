@@ -19134,6 +19134,76 @@ _demux_pop_warning (GstBus *bus)
 }
 
 /**
+ * @brief A malformed index must not redirect a pad to tensor zero.
+ */
+TEST (testTensorDemux, malformedTensorpick_n)
+{
+  const gchar *invalid[] = {
+    "0oops",
+    "0,1:bad",
+    "1++0",
+    "1:",
+    "0,,1",
+    "-1",
+    "4294967296",
+  };
+
+  for (const gchar *pick : invalid) {
+    demuxPadOutput out[DEMUX_TEST_MAX_PADS] = {};
+    gsize size;
+    GstHarness *h = _demux_harness_new (out, &size);
+    GstBus *bus = _split_harness_bus (h);
+    gchar *selection = NULL;
+
+    g_object_set (h->element, "tensorpick", "1", NULL);
+    g_object_set (h->element, "tensorpick", pick, NULL);
+    EXPECT_TRUE (_demux_pop_warning (bus)) << pick;
+    g_object_get (h->element, "tensorpick", &selection, NULL);
+    EXPECT_STREQ (selection, "1") << pick;
+    g_free (selection);
+
+    EXPECT_EQ (_demux_push (h, size), GST_FLOW_OK) << pick;
+    EXPECT_EQ ((guint) h->element->numsrcpads, 1U) << pick;
+    EXPECT_EQ (out[0].buffer_size, 32U) << pick;
+    EXPECT_EQ (out[0].first_byte, 16U) << pick;
+
+    _split_harness_bus_clear (h, bus);
+    _demux_outputs_clear (out);
+    gst_harness_teardown (h);
+  }
+}
+
+/**
+ * @brief Allow whitespace around grouped indices and an empty selection to reset.
+ */
+TEST (testTensorDemux, groupedTensorpickAndReset)
+{
+  demuxPadOutput out[DEMUX_TEST_MAX_PADS] = {};
+  gsize size;
+  GstHarness *h = _demux_harness_new (out, &size);
+  GstBus *bus = _split_harness_bus (h);
+  gchar *selection = NULL;
+
+  g_object_set (h->element, "tensorpick", "1", NULL);
+  g_object_set (h->element, "tensorpick", "", NULL);
+  g_object_get (h->element, "tensorpick", &selection, NULL);
+  EXPECT_STREQ (selection, "");
+  g_free (selection);
+
+  g_object_set (h->element, "tensorpick", " 01 + 0 , 0 : 1 ", NULL);
+  EXPECT_FALSE (_demux_pop_warning (bus));
+  EXPECT_EQ (_demux_push (h, size), GST_FLOW_OK);
+  EXPECT_STREQ (out[0].dimensions, "2:4:4,1:4:4");
+  EXPECT_STREQ (out[1].dimensions, "1:4:4,2:4:4");
+  EXPECT_EQ (out[0].first_byte, 16U);
+  EXPECT_EQ (out[1].first_byte, 0U);
+
+  _split_harness_bus_clear (h, bus);
+  _demux_outputs_clear (out);
+  gst_harness_teardown (h);
+}
+
+/**
  * @brief Without tensorpick, src_n carries tensor n, described by the input.
  */
 TEST (testTensorDemux, tensorsWithoutTensorpick)
