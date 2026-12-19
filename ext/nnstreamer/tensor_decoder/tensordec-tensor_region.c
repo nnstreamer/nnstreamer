@@ -557,7 +557,7 @@ compare_detection (gconstpointer _a, gconstpointer _b)
 }
 
 /**
- * @brief Calculate the intersected surface
+ * @brief Calculate the intersection over union of two crop regions.
  */
 static gfloat
 iou (detected_object *a, detected_object *b)
@@ -566,13 +566,15 @@ iou (detected_object *a, detected_object *b)
   int y1 = MAX (a->y, b->y);
   int x2 = MIN (a->x + a->width, b->x + b->width);
   int y2 = MIN (a->y + a->height, b->y + b->height);
-  int w = MAX (0, (x2 - x1 + 1));
-  int h = MAX (0, (y2 - y1 + 1));
-  float inter = w * h;
-  float areaA = a->width * a->height;
-  float areaB = b->width * b->height;
-  float o = inter / (areaA + areaB - inter);
-  return (o >= 0) ? o : 0;
+  /* x + width and y + height are exclusive crop boundaries. */
+  int w = MAX (0, x2 - x1);
+  int h = MAX (0, y2 - y1);
+  double inter = (double) w * h;
+  double areaA = (double) a->width * a->height;
+  double areaB = (double) b->width * b->height;
+  double union_area = areaA + areaB - inter;
+
+  return union_area > 0.0 ? (gfloat) (inter / union_area) : 0.0f;
 }
 
 /**

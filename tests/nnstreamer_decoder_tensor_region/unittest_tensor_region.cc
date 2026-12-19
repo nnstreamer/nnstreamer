@@ -395,6 +395,17 @@ class tensorRegionDecode : public ::testing::Test
   }
 
   /**
+   * @brief Decode two boxes with the second scoring higher for NMS.
+   */
+  gboolean decodePair (const gchar *size, float x0, float x1, guint32 *regions)
+  {
+    const float boxes[4 * DETECTIONS] = { 0, x0, 0, 0, 0, x1, 0, 0 };
+    const float scores[DETECTIONS] = { DETECTED, DETECTED + 1.0f };
+
+    return decoder->setOption (&pdata, 3, size) && decode (boxes, scores, 2, regions);
+  }
+
+  /**
    * @brief Decode a single detected box into one region.
    */
   gboolean decodeOne (float y, float x, float h, float w, guint32 *region)
@@ -589,6 +600,66 @@ TEST_F (tensorRegionDecode, droppedBoxTakesNoRegion_n)
 
   ASSERT_TRUE (decode (boxes, scores, 2, regions));
   expectRegion (regions, 75U, 75U, 150U, 150U);
+  expectRegion (regions + 4, 0U, 0U, 0U, 0U);
+}
+
+/**
+ * @brief Adjacent 2x2 crops share an edge but no pixels.
+ */
+TEST_F (tensorRegionDecode, adjacentRegions)
+{
+  guint32 regions[8];
+
+  ASSERT_TRUE (decodePair ("4:4", -5.0f, 5.0f, regions));
+  expectRegion (regions, 2U, 1U, 2U, 2U);
+  expectRegion (regions + 4, 0U, 1U, 2U, 2U);
+}
+
+/**
+ * @brief Identical 2x2 crops must not produce duplicate regions.
+ */
+TEST_F (tensorRegionDecode, duplicateRegion_n)
+{
+  guint32 regions[8];
+
+  ASSERT_TRUE (decodePair ("4:4", 0, 0, regions));
+  expectRegion (regions, 1U, 1U, 2U, 2U);
+  expectRegion (regions + 4, 0U, 0U, 0U, 0U);
+}
+
+/**
+ * @brief Two 3x3 crops offset by one pixel have IoU 6/12, exactly the threshold.
+ */
+TEST_F (tensorRegionDecode, overlapAtThreshold)
+{
+  guint32 regions[8];
+
+  ASSERT_TRUE (decodePair ("6:6", 0, 2.5f, regions));
+  expectRegion (regions, 2U, 1U, 3U, 3U);
+  expectRegion (regions + 4, 1U, 1U, 3U, 3U);
+}
+
+/**
+ * @brief Suppress the lower score above the threshold (IoU 12/20).
+ */
+TEST_F (tensorRegionDecode, overlapAboveThreshold_n)
+{
+  guint32 regions[8];
+
+  ASSERT_TRUE (decodePair ("8:8", 0, 2.5f, regions));
+  expectRegion (regions, 3U, 2U, 4U, 4U);
+  expectRegion (regions + 4, 0U, 0U, 0U, 0U);
+}
+
+/**
+ * @brief A 65536x65536 crop area does not fit in a 32-bit integer.
+ */
+TEST_F (tensorRegionDecode, largeDuplicateRegion_n)
+{
+  guint32 regions[8];
+
+  ASSERT_TRUE (decodePair ("131072:131072", 0, 0, regions));
+  expectRegion (regions, 32768U, 32768U, 65536U, 65536U);
   expectRegion (regions + 4, 0U, 0U, 0U, 0U);
 }
 
