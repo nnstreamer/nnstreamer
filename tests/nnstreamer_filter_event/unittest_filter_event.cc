@@ -15,6 +15,7 @@
 #include <gst/app/gstappsrc.h>
 #include <gst/gst.h>
 #include <string.h>
+#include <string>
 
 #include <nnstreamer_cppplugin_api_filter.hh>
 #include <nnstreamer_plugin_api_filter.h>
@@ -34,6 +35,7 @@ class event_mock_subplugin : public nnstreamer::tensor_filter_subplugin
   static int event_ret;
   static guint num_events[RESUME + 1];
   static tensors_layout last_layout;
+  static std::string last_custom;
   static void *last_data;
   static GstTensorFilterFrameworkEventData last_event;
 
@@ -86,6 +88,9 @@ class event_mock_subplugin : public nnstreamer::tensor_filter_subplugin
 
     if (ops == SET_INPUT_PROP || ops == SET_OUTPUT_PROP) {
       memcpy (last_layout, data.layout, sizeof (last_layout));
+    } else if (ops == CUSTOM_PROP) {
+      /* The caller frees a rejected value when the handler returns. */
+      last_custom = data.custom_properties ? data.custom_properties : "";
     } else {
       last_data = data.data;
       memcpy (&last_event, &data, sizeof (last_event));
@@ -113,6 +118,7 @@ event_mock_subplugin *event_mock_subplugin::registered = nullptr;
 int event_mock_subplugin::event_ret = 0;
 guint event_mock_subplugin::num_events[RESUME + 1];
 tensors_layout event_mock_subplugin::last_layout;
+std::string event_mock_subplugin::last_custom;
 void *event_mock_subplugin::last_data = nullptr;
 GstTensorFilterFrameworkEventData event_mock_subplugin::last_event;
 
@@ -833,6 +839,67 @@ TEST_F (testFilterEvent, probeWithoutClass_n)
   EXPECT_EQ (priv.fw->eventHandler (&fw, &priv.prop, NULL, RELOAD_MODEL, NULL), -EINVAL);
 
   EXPECT_EQ (event_mock_subplugin::num_events[RELOAD_MODEL], 0U);
+}
+
+/**
+ * @brief Change custom through an opened element and check what the V1 mock received.
+ */
+static void
+_check_custom_update (int result)
+{
+  GstElement *filter = gst_element_factory_make ("tensor_filter", NULL);
+  g_autofree gchar *custom = NULL;
+
+  ASSERT_NE (filter, nullptr);
+  g_object_set (filter, "framework", event_mock_subplugin::mock_name, "custom",
+      "NumThreads:1", NULL);
+  EXPECT_EQ (gst_element_set_state (filter, GST_STATE_PAUSED), GST_STATE_CHANGE_SUCCESS);
+  EXPECT_EQ (event_mock_subplugin::num_events[CUSTOM_PROP], 0U);
+
+  event_mock_subplugin::event_ret = result;
+  event_mock_subplugin::last_custom.clear ();
+#if !defined(__TIZEN__) && !defined(__ANDROID__)
+  guint critical_count = 0;
+  guint handler = _watch_critical_logs (&critical_count);
+#endif
+  g_object_set (filter, "custom", "NumThreads:2", NULL);
+#if !defined(__TIZEN__) && !defined(__ANDROID__)
+  g_log_remove_handler (NULL, handler);
+  EXPECT_EQ (critical_count, result == 0 ? 0U : 1U);
+#endif
+
+  EXPECT_EQ (event_mock_subplugin::num_events[CUSTOM_PROP], 1U);
+  EXPECT_EQ (event_mock_subplugin::last_custom, "NumThreads:2");
+  g_object_get (filter, "custom", &custom, NULL);
+  EXPECT_STREQ (custom, result == 0 ? "NumThreads:2" : "NumThreads:1");
+
+  event_mock_subplugin::event_ret = 0;
+  EXPECT_EQ (gst_element_set_state (filter, GST_STATE_NULL), GST_STATE_CHANGE_SUCCESS);
+  gst_object_unref (filter);
+}
+
+/**
+ * @brief An accepted custom update becomes the element's new property.
+ */
+TEST_F (testFilterEvent, customElement)
+{
+  _check_custom_update (0);
+}
+
+/**
+ * @brief A framework rejecting the value keeps the original property.
+ */
+TEST_F (testFilterEvent, customElementInvalid_n)
+{
+  _check_custom_update (-EINVAL);
+}
+
+/**
+ * @brief A framework without CUSTOM_PROP support keeps the original property.
+ */
+TEST_F (testFilterEvent, customElementUnsupported_n)
+{
+  _check_custom_update (-ENOENT);
 }
 
 /**
