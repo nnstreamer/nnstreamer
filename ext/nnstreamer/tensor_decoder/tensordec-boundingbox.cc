@@ -322,22 +322,27 @@ compare_detection (gconstpointer _a, gconstpointer _b)
 }
 
 /**
- * @brief Calculate the intersected surface
+ * @brief Calculate intersection over union for axis-aligned boxes.
  */
 static gfloat
 iou (detectedObject *a, detectedObject *b)
 {
+  if (a->width <= 0 || a->height <= 0 || b->width <= 0 || b->height <= 0)
+    return 0.0f;
+
+  /* Width and height are lengths, so the right and bottom edges are exclusive. */
   int x1 = MAX (a->x, b->x);
   int y1 = MAX (a->y, b->y);
-  int x2 = MIN (a->x + a->width, b->x + b->width);
-  int y2 = MIN (a->y + a->height, b->y + b->height);
-  int w = MAX (0, (x2 - x1 + 1));
-  int h = MAX (0, (y2 - y1 + 1));
-  float inter = w * h;
-  float areaA = a->width * a->height;
-  float areaB = b->width * b->height;
-  float o = inter / (areaA + areaB - inter);
-  return (o >= 0) ? o : 0;
+  gint64 x2 = MIN ((gint64) a->x + a->width, (gint64) b->x + b->width);
+  gint64 y2 = MIN ((gint64) a->y + a->height, (gint64) b->y + b->height);
+  if (x2 <= x1 || y2 <= y1)
+    return 0.0f;
+
+  double inter = (double) (x2 - x1) * (y2 - y1);
+  double areaA = (double) a->width * a->height;
+  double areaB = (double) b->width * b->height;
+
+  return (gfloat) (inter / (areaA + areaB - inter));
 }
 
 /**
