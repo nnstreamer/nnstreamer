@@ -590,17 +590,15 @@ _push_byte (GstElement *src, guint8 value, GstClockTime pts)
 }
 
 /**
- * @brief Run tensor_mux with basepad sync and check every output.
- * @param base_pad the index of the base pad, sink_0 or sink_1
- * @param duration the duration of sync-option, or NULL for the default
- * @param base_pts the timestamps of the base pad, whose buffer i holds i
+ * @brief Check both tensors and the timestamp of each synchronized output.
+ * @param base_pad the pad whose buffer i holds i and sets the expected PTS
+ * @param options the synchronization properties of tensor_mux
+ * @param base_pts the timestamps of the base pad
  * @param other_pts the timestamps of the other pad, whose buffer i holds 100 + i
- * @param expected the value taken from the other pad by each output; output i
- *        takes base buffer i, and the stream ends after the last base buffer
+ * @param expected the value taken from the other pad by each output
  */
 static void
-_run_basepad (guint base_pad, const gchar *duration,
-    const std::vector<GstClockTime> &base_pts,
+_run_sync (guint base_pad, const gchar *options, const std::vector<GstClockTime> &base_pts,
     const std::vector<GstClockTime> &other_pts, const std::vector<guint8> &expected)
 {
   g_autoptr (GstElement) pipeline = NULL;
@@ -615,9 +613,9 @@ _run_basepad (guint base_pad, const gchar *duration,
 
   desc = g_strdup_printf ("appsrc name=src0 format=time caps=" MUX_ONE_BYTE_CAPS " ! mux.sink_0 "
                           "appsrc name=src1 format=time caps=" MUX_ONE_BYTE_CAPS " ! mux.sink_1 "
-                          "tensor_mux name=mux sync-mode=basepad sync-option=%u%s%s ! "
+                          "tensor_mux name=mux %s ! "
                           "appsink name=sink sync=false",
-      base_pad, duration ? ":" : "", duration ? duration : "");
+      options);
   pipeline = gst_parse_launch (desc, NULL);
   g_free (desc);
   ASSERT_NE (pipeline, nullptr);
@@ -676,6 +674,19 @@ _run_basepad (guint base_pad, const gchar *duration,
   EXPECT_TRUE (eos);
 
   EXPECT_EQ (setPipelineStateSync (pipeline, GST_STATE_NULL, UNITTEST_STATECHANGE_TIMEOUT), 0);
+}
+
+/**
+ * @brief Run a basepad case with an optional explicit tolerance.
+ */
+static void
+_run_basepad (guint base_pad, const gchar *duration,
+    const std::vector<GstClockTime> &base_pts,
+    const std::vector<GstClockTime> &other_pts, const std::vector<guint8> &expected)
+{
+  g_autofree gchar *options = g_strdup_printf ("sync-mode=basepad sync-option=%u%s%s",
+      base_pad, duration ? ":" : "", duration ? duration : "");
+  _run_sync (base_pad, options, base_pts, other_pts, expected);
 }
 
 /**
@@ -777,6 +788,45 @@ TEST (tensorMuxBasepad, secondPadOutside_n)
 {
   _run_basepad (1, NULL, { GST_SECOND, GST_SECOND + 100 * GST_MSECOND },
       { GST_SECOND, GST_SECOND + 200 * GST_MSECOND }, { 100, 100 });
+}
+
+/**
+ * @brief When the other pad catches up, both base buffers at 100 ms must
+ *        reach the output, in order, whichever pad is the base.
+ */
+TEST (tensorMuxBasepad, repeatedTimestampAfterCatchUp)
+{
+  for (guint base = 0; base < 2; base++) {
+    SCOPED_TRACE (base);
+    _run_basepad (base, "50000000", { 0, 100 * GST_MSECOND, 100 * GST_MSECOND },
+        { 0, 50 * GST_MSECOND, 100 * GST_MSECOND, 100 * GST_MSECOND }, { 100, 102, 103 });
+  }
+}
+
+/**
+ * @brief At the last base timestamp the 110 ms buffer is still within the
+ *        50 ms tolerance, even after dropping the earlier 50 ms buffer.
+ */
+TEST (tensorMuxBasepad, lastBaseToleranceAfterCatchUp)
+{
+  for (guint base = 0; base < 2; base++) {
+    SCOPED_TRACE (base);
+    _run_basepad (base, "50000000", { 0, 100 * GST_MSECOND },
+        { 0, 50 * GST_MSECOND, 110 * GST_MSECOND }, { 100, 102 });
+  }
+}
+
+/**
+ * @brief Slowest sync must also keep the first 100 ms buffer while the
+ *        other pad catches up, even if the next buffer has the same PTS.
+ */
+TEST (tensorMuxSlowest, repeatedTimestampAfterCatchUp)
+{
+  for (guint base = 0; base < 2; base++) {
+    SCOPED_TRACE (base);
+    _run_sync (base, "sync-mode=slowest", { 0, 100 * GST_MSECOND, 100 * GST_MSECOND },
+        { 0, 50 * GST_MSECOND, 100 * GST_MSECOND, 100 * GST_MSECOND }, { 100, 102, 103 });
+  }
 }
 
 /**
