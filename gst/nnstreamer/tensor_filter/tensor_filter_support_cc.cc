@@ -271,8 +271,12 @@ tensor_filter_subplugin::cpp_eventHandler (const GstTensorFilterFramework *tf,
   tensor_filter_subplugin *obj;
   GstTensorFilterFrameworkEventData empty_data;
 
-  if (private_data == nullptr && ops == RELOAD_MODEL && data == NULL) {
-    /** is-updatable asks before open: let the empty object of the class answer */
+  if (private_data == nullptr
+      && ((ops == RELOAD_MODEL && data == NULL) || (ops == DESTROY_NOTIFY && data != NULL))) {
+    /**
+     * is-updatable asks before open and wrapped output memory may outlive
+     * close: let the empty object of the class answer.
+     */
     if (tf == nullptr && prop != nullptr && prop->fwname != nullptr)
       tf = nnstreamer_filter_find (prop->fwname);
     if (tf == nullptr || tf->version != GST_TENSOR_FILTER_FRAMEWORK_V1)

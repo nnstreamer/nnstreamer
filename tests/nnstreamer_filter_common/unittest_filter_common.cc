@@ -2022,6 +2022,7 @@ class async_output_subplugin : public nnstreamer::tensor_filter_subplugin
   static bool closed; /**< records suspend closing the active instance */
   static guint invocations; /**< number of inputs accepted by the mock */
   static std::atomic<guint> released; /**< output allocations released by the framework */
+  static std::atomic<guint> released_on_empty; /**< allocations released on the empty object */
   bool configured = false; /**< distinguishes an instance from the factory */
   GstTensorFilterProperties *properties = nullptr; /**< configured instance properties */
   static GstTensorFilterProperties *pending; /**< live properties until teardown */
@@ -2110,6 +2111,8 @@ class async_output_subplugin : public nnstreamer::tensor_filter_subplugin
     if (ops == DESTROY_NOTIFY) {
       if (data.data) {
         released.fetch_add (1);
+        if (this == registered)
+          released_on_empty.fetch_add (1);
         g_free (data.data);
       }
       return 0;
@@ -2167,6 +2170,7 @@ std::condition_variable async_output_subplugin::cond;
 bool async_output_subplugin::closed = false;
 guint async_output_subplugin::invocations = 0;
 std::atomic<guint> async_output_subplugin::released{ 0 };
+std::atomic<guint> async_output_subplugin::released_on_empty{ 0 };
 GstTensorFilterProperties *async_output_subplugin::pending = nullptr;
 
 /** @brief Exercise queued inputs and callback outputs without an ML runtime. */
@@ -2186,6 +2190,7 @@ class testFilterAsyncOutput : public ::testing::Test
     async_output_subplugin::closed = false;
     async_output_subplugin::invocations = 0;
     async_output_subplugin::released.store (0);
+    async_output_subplugin::released_on_empty.store (0);
     async_output_subplugin::init ();
     ASSERT_NE (async_output_subplugin::registered, nullptr);
     int fd = g_file_open_tmp ("nnstreamer-async-XXXXXX", &model, nullptr);
@@ -2788,6 +2793,439 @@ TEST_F (testFilterAsyncOutput, nonDynamicFlexibleInvalidLaterMetadata_n)
   EXPECT_NO_FATAL_FAILURE (expectValue (sample, 0x5a));
   if (sample)
     gst_sample_unref (sample);
+}
+
+/** @brief Wrapped static async output outliving pipeline teardown still triggers DESTROY_NOTIFY. */
+TEST_F (testFilterAsyncOutput, asyncWrappedOutputOutlivesClose)
+{
+  g_autofree gchar *description = g_strdup_printf (
+      "appsrc name=source caps=\"other/tensors,num_tensors=1,types=uint8,"
+      "dimensions=1:1:1:1,format=static,framerate=0/1\" ! "
+      "tensor_filter name=filter framework=async_output_mock model=%s "
+      "invoke-dynamic=false invoke-async=true ! "
+      "appsink name=sink sync=false async=false",
+      model);
+  GError *error = nullptr;
+  pipeline = gst_parse_launch (description, &error);
+  ASSERT_EQ (error, nullptr);
+  ASSERT_NE (pipeline, nullptr);
+  sink = gst_bin_get_by_name (GST_BIN (pipeline), "sink");
+  GstElement *source = gst_bin_get_by_name (GST_BIN (pipeline), "source");
+  ASSERT_NE (sink, nullptr);
+  ASSERT_NE (source, nullptr);
+  ASSERT_NE (gst_element_set_state (pipeline, GST_STATE_PLAYING), GST_STATE_CHANGE_FAILURE);
+
+  guint8 value = 0x2a;
+  GstBuffer *input = gst_buffer_new_allocate (nullptr, sizeof (value), nullptr);
+  gst_buffer_fill (input, 0, &value, sizeof (value));
+  EXPECT_EQ (gst_app_src_push_buffer (GST_APP_SRC (source), input), GST_FLOW_OK);
+  gst_object_unref (source);
+  ASSERT_TRUE (async_output_subplugin::waitForInput ());
+
+  async_output_subplugin::dispatch (0x6b);
+  GstSample *sample = gst_app_sink_try_pull_sample (GST_APP_SINK (sink), GST_SECOND);
+  ASSERT_NE (sample, nullptr);
+
+  GstElement *p = pipeline;
+  GstElement *s = sink;
+  pipeline = nullptr;
+  sink = nullptr;
+
+  ASSERT_NE (gst_element_set_state (p, GST_STATE_NULL), GST_STATE_CHANGE_FAILURE);
+  gst_object_unref (s);
+  gst_object_unref (p);
+
+  EXPECT_EQ (async_output_subplugin::released.load (), 0U);
+  gst_sample_unref (sample);
+  EXPECT_EQ (async_output_subplugin::released.load (), 1U);
+  EXPECT_EQ (async_output_subplugin::released_on_empty.load (), 1U);
+}
+
+/** @brief Post-close async dispatch releases result data on the empty object. */
+TEST_F (testFilterAsyncOutput, asyncResultCleanupAfterClose_n)
+{
+  g_autofree gchar *description = g_strdup_printf (
+      "appsrc name=source caps=\"other/tensors,num_tensors=1,types=uint8,"
+      "dimensions=1:1:1:1,format=static,framerate=0/1\" ! "
+      "tensor_filter name=filter framework=async_output_mock model=%s "
+      "invoke-dynamic=false invoke-async=true ! "
+      "appsink name=sink sync=false async=false",
+      model);
+  GError *error = nullptr;
+  pipeline = gst_parse_launch (description, &error);
+  ASSERT_EQ (error, nullptr);
+  ASSERT_NE (pipeline, nullptr);
+  sink = gst_bin_get_by_name (GST_BIN (pipeline), "sink");
+  GstElement *source = gst_bin_get_by_name (GST_BIN (pipeline), "source");
+  ASSERT_NE (sink, nullptr);
+  ASSERT_NE (source, nullptr);
+  ASSERT_NE (gst_element_set_state (pipeline, GST_STATE_PLAYING), GST_STATE_CHANGE_FAILURE);
+
+  guint8 value = 0x2a;
+  GstBuffer *input = gst_buffer_new_allocate (nullptr, sizeof (value), nullptr);
+  gst_buffer_fill (input, 0, &value, sizeof (value));
+  EXPECT_EQ (gst_app_src_push_buffer (GST_APP_SRC (source), input), GST_FLOW_OK);
+  gst_object_unref (source);
+  ASSERT_TRUE (async_output_subplugin::waitForInput ());
+
+  /* Stop closes the sub-plugin (privateData == NULL) while the element stays alive. */
+  ASSERT_NE (gst_element_set_state (pipeline, GST_STATE_NULL), GST_STATE_CHANGE_FAILURE);
+  ASSERT_TRUE (async_output_subplugin::waitForClose ());
+
+  /**
+   * GST_STATE_NULL clears fw_opened, so the async callback takes its early
+   * !prop->fw_opened error path before allocating outbuf or calling
+   * gst_pad_push(), releasing the result via destroy_notify_util().
+   */
+  async_output_subplugin::dispatch (0x7c);
+  EXPECT_EQ (async_output_subplugin::released.load (), 1U);
+  EXPECT_EQ (async_output_subplugin::released_on_empty.load (), 1U);
+}
+
+/**
+ * @brief Minimal C++ sub-plugin that allocates output via g_malloc and relies
+ *        on the base eventHandler returning -ENOENT so tensor_filter calls g_free.
+ */
+class default_alloc_subplugin : public nnstreamer::tensor_filter_subplugin
+{
+  public:
+  static default_alloc_subplugin *registered; /**< registered empty object */
+
+  /** @brief create a new instance for open() */
+  tensor_filter_subplugin &getEmptyInstance () override
+  {
+    return *(new default_alloc_subplugin ());
+  }
+
+  /** @brief accept open without a model file */
+  void configure_instance (const GstTensorFilterProperties *prop) override
+  {
+    UNUSED (prop);
+  }
+
+  /** @brief allocate the 4-byte output with g_malloc */
+  void invoke (const GstTensorMemory *input, GstTensorMemory *output) override
+  {
+    output[0].size = input[0].size;
+    output[0].data = _g_memdup (input[0].data, input[0].size);
+  }
+
+  /** @brief declare allocate_in_invoke with no model file required */
+  void getFrameworkInfo (GstTensorFilterFrameworkInfo &info) override
+  {
+    info.name = "default_alloc_mock";
+    info.allow_in_place = FALSE;
+    info.allocate_in_invoke = TRUE;
+    info.run_without_model = TRUE;
+    info.verify_model_path = FALSE;
+    info.hw_list = nullptr;
+    info.num_hw = 0;
+  }
+
+  /** @brief report one 4-byte uint8 tensor in each direction */
+  int getModelInfo (model_info_ops ops, GstTensorsInfo &in_info, GstTensorsInfo &out_info) override
+  {
+    if (ops != GET_IN_OUT_INFO)
+      return -ENOENT;
+
+    gst_tensors_info_init (&in_info);
+    in_info.num_tensors = 1;
+    in_info.info[0].type = _NNS_UINT8;
+    in_info.info[0].dimension[0] = 4;
+    for (guint i = 1; i < 4; i++)
+      in_info.info[0].dimension[i] = 1;
+    gst_tensors_info_copy (&out_info, &in_info);
+    return 0;
+  }
+
+  /** @brief register the default-alloc mock sub-plugin */
+  static void init ()
+  {
+    registered = register_subplugin<default_alloc_subplugin> ();
+  }
+
+  /** @brief unregister the default-alloc mock sub-plugin */
+  static void fini ()
+  {
+    if (registered)
+      unregister_subplugin<default_alloc_subplugin> (registered);
+    registered = nullptr;
+  }
+};
+
+default_alloc_subplugin *default_alloc_subplugin::registered = nullptr;
+
+/**
+ * @brief C++ sub-plugin that allocates output with C++ new[] and releases it
+ *        in eventHandler(DESTROY_NOTIFY) with delete[].
+ */
+class custom_destroy_subplugin : public nnstreamer::tensor_filter_subplugin
+{
+  public:
+  static custom_destroy_subplugin *registered; /**< registered empty object */
+  static std::atomic<guint> calls; /**< total DESTROY_NOTIFY calls */
+  static std::atomic<guint> released; /**< non-null buffers released */
+  static std::atomic<guint> released_on_empty; /**< releases on the empty object */
+
+  /** @brief create a new instance for open() */
+  tensor_filter_subplugin &getEmptyInstance () override
+  {
+    return *(new custom_destroy_subplugin ());
+  }
+
+  /** @brief accept open without a model file */
+  void configure_instance (const GstTensorFilterProperties *prop) override
+  {
+    UNUSED (prop);
+  }
+
+  /** @brief allocate output with new[] so g_free would mismatch under Valgrind */
+  void invoke (const GstTensorMemory *input, GstTensorMemory *output) override
+  {
+    guint8 *buf = new guint8[input[0].size];
+    memcpy (buf, input[0].data, input[0].size);
+    output[0].size = input[0].size;
+    output[0].data = buf;
+  }
+
+  /** @brief declare allocate_in_invoke with no model file required */
+  void getFrameworkInfo (GstTensorFilterFrameworkInfo &info) override
+  {
+    info.name = "custom_destroy_mock";
+    info.allow_in_place = FALSE;
+    info.allocate_in_invoke = TRUE;
+    info.run_without_model = TRUE;
+    info.verify_model_path = FALSE;
+    info.hw_list = nullptr;
+    info.num_hw = 0;
+  }
+
+  /** @brief report one 4-byte uint8 tensor in each direction */
+  int getModelInfo (model_info_ops ops, GstTensorsInfo &in_info, GstTensorsInfo &out_info) override
+  {
+    if (ops != GET_IN_OUT_INFO)
+      return -ENOENT;
+
+    gst_tensors_info_init (&in_info);
+    in_info.num_tensors = 1;
+    in_info.info[0].type = _NNS_UINT8;
+    in_info.info[0].dimension[0] = 4;
+    for (guint i = 1; i < 4; i++)
+      in_info.info[0].dimension[i] = 1;
+    gst_tensors_info_copy (&out_info, &in_info);
+    return 0;
+  }
+
+  /** @brief release new[]-allocated output without per-instance state */
+  int eventHandler (event_ops ops, GstTensorFilterFrameworkEventData &data) override
+  {
+    if (ops == DESTROY_NOTIFY) {
+      calls.fetch_add (1);
+      if (data.data != nullptr) {
+        delete[] static_cast<guint8 *> (data.data);
+        released.fetch_add (1);
+        if (this == registered)
+          released_on_empty.fetch_add (1);
+      }
+      return 0;
+    }
+    return -ENOENT;
+  }
+
+  /** @brief register the custom-destroy mock sub-plugin */
+  static void init ()
+  {
+    calls.store (0);
+    released.store (0);
+    released_on_empty.store (0);
+    registered = register_subplugin<custom_destroy_subplugin> ();
+  }
+
+  /** @brief unregister the custom-destroy mock sub-plugin */
+  static void fini ()
+  {
+    if (registered)
+      unregister_subplugin<custom_destroy_subplugin> (registered);
+    registered = nullptr;
+  }
+};
+
+custom_destroy_subplugin *custom_destroy_subplugin::registered = nullptr;
+std::atomic<guint> custom_destroy_subplugin::calls{ 0 };
+std::atomic<guint> custom_destroy_subplugin::released{ 0 };
+std::atomic<guint> custom_destroy_subplugin::released_on_empty{ 0 };
+
+/**
+ * @brief Fixture for verifying DESTROY_NOTIFY after close on C++ sub-plugins.
+ */
+class testFilterDestroyNotifyAfterClose : public ::testing::Test
+{
+  protected:
+  /** @brief register both C++ mock sub-plugins */
+  void SetUp () override
+  {
+    default_alloc_subplugin::init ();
+    custom_destroy_subplugin::init ();
+    ASSERT_NE (default_alloc_subplugin::registered, nullptr);
+    ASSERT_NE (custom_destroy_subplugin::registered, nullptr);
+  }
+
+  /** @brief unregister both C++ mock sub-plugins */
+  void TearDown () override
+  {
+    custom_destroy_subplugin::fini ();
+    default_alloc_subplugin::fini ();
+  }
+
+  /** @brief push one 4-byte buffer through a C++ filter and return the pulled sample after teardown */
+  GstSample *runAndTeardownBeforeUnref (const gchar *framework)
+  {
+    g_autofree gchar *description
+        = g_strdup_printf ("appsrc name=source caps=\"other/tensors,num_tensors=1,types=uint8,"
+                           "dimensions=4:1:1:1,format=static,framerate=0/1\" ! "
+                           "tensor_filter name=filter framework=%s ! "
+                           "appsink name=sink sync=false async=false",
+            framework);
+    GError *error = nullptr;
+    GstElement *pipeline = gst_parse_launch (description, &error);
+    EXPECT_EQ (error, nullptr);
+    if (error)
+      g_error_free (error);
+    if (!pipeline)
+      return nullptr;
+
+    GstElement *source = gst_bin_get_by_name (GST_BIN (pipeline), "source");
+    GstElement *sink = gst_bin_get_by_name (GST_BIN (pipeline), "sink");
+    EXPECT_NE (source, nullptr);
+    EXPECT_NE (sink, nullptr);
+    EXPECT_NE (gst_element_set_state (pipeline, GST_STATE_PLAYING), GST_STATE_CHANGE_FAILURE);
+
+    const guint8 payload[4] = { 0x11, 0x22, 0x33, 0x44 };
+    GstBuffer *input = gst_buffer_new_allocate (nullptr, sizeof (payload), nullptr);
+    gst_buffer_fill (input, 0, payload, sizeof (payload));
+    EXPECT_EQ (gst_app_src_push_buffer (GST_APP_SRC (source), input), GST_FLOW_OK);
+    gst_object_unref (source);
+
+    GstSample *sample = gst_app_sink_try_pull_sample (GST_APP_SINK (sink), GST_SECOND);
+    EXPECT_NE (sample, nullptr);
+
+    /* Close the sub-plugin and drop the pipeline before releasing the output sample. */
+    EXPECT_NE (gst_element_set_state (pipeline, GST_STATE_NULL), GST_STATE_CHANGE_FAILURE);
+    gst_object_unref (sink);
+    gst_object_unref (pipeline);
+
+    return sample;
+  }
+};
+
+/**
+ * @brief Wrapped output from a default C++ sub-plugin outliving element teardown
+ *        falls back to g_free() without leaking or reading freed element memory.
+ */
+TEST_F (testFilterDestroyNotifyAfterClose, wrappedOutputOutlivesElementDefaultDestroy)
+{
+  GstSample *sample = runAndTeardownBeforeUnref ("default_alloc_mock");
+  ASSERT_NE (sample, nullptr);
+
+  GstBuffer *buffer = gst_sample_get_buffer (sample);
+  GstMapInfo map;
+  ASSERT_TRUE (gst_buffer_map (buffer, &map, GST_MAP_READ));
+  ASSERT_EQ (map.size, 4U);
+  EXPECT_EQ (map.data[0], 0x11);
+  EXPECT_EQ (map.data[3], 0x44);
+  gst_buffer_unmap (buffer, &map);
+
+  gst_sample_unref (sample);
+}
+
+/**
+ * @brief Direct destroy_notify_util after unload_fw falls back to g_free() for
+ * a default C++ sub-plugin.
+ */
+TEST_F (testFilterDestroyNotifyAfterClose, destroyNotifyAfterUnloadDefaultGFree)
+{
+  GstTensorFilterPrivate priv;
+
+  gst_tensor_filter_common_init_property (&priv);
+  g_free ((gpointer) priv.prop.fwname);
+  priv.prop.fwname = g_strdup ("default_alloc_mock");
+  priv.fw = nnstreamer_filter_find ("default_alloc_mock");
+  ASSERT_NE (priv.fw, nullptr);
+  ASSERT_TRUE (gst_tensor_filter_common_open_fw (&priv));
+
+  gst_tensor_filter_common_unload_fw (&priv, FALSE);
+  ASSERT_NE (priv.fw, nullptr);
+  ASSERT_EQ (priv.privateData, nullptr);
+
+  void *buf = g_malloc0 (64);
+  gst_tensor_filter_destroy_notify_util (&priv, buf);
+
+  gst_tensor_filter_common_close_fw (&priv);
+  gst_tensor_filter_common_free_property (&priv);
+}
+
+/**
+ * @brief Wrapped output from a C++ sub-plugin with custom DESTROY_NOTIFY
+ *        outliving element teardown runs the handler on the empty object.
+ */
+TEST_F (testFilterDestroyNotifyAfterClose, wrappedOutputOutlivesElementCustomDestroy)
+{
+  GstSample *sample = runAndTeardownBeforeUnref ("custom_destroy_mock");
+  ASSERT_NE (sample, nullptr);
+
+  EXPECT_EQ (custom_destroy_subplugin::released.load (), 0U);
+  gst_sample_unref (sample);
+  EXPECT_EQ (custom_destroy_subplugin::released.load (), 1U);
+  EXPECT_EQ (custom_destroy_subplugin::released_on_empty.load (), 1U);
+}
+
+/**
+ * @brief Without an instance, DESTROY_NOTIFY resolves the class by framework or
+ *        name and refuses null event data or unresolvable classes.
+ */
+TEST_F (testFilterDestroyNotifyAfterClose, destroyNotifyWithoutInstanceInvalidArgs_n)
+{
+  const GstTensorFilterFramework *fw = nnstreamer_filter_find ("custom_destroy_mock");
+  GstTensorFilterProperties prop;
+  GstTensorFilterFramework fw_copy;
+  GstTensorFilterFrameworkEventData event_data;
+  guint8 dummy = 0;
+
+  ASSERT_NE (fw, nullptr);
+  memset (&prop, 0, sizeof (prop));
+  prop.fwname = "custom_destroy_mock";
+
+  /* NULL event data is refused without reaching the class. */
+  EXPECT_EQ (fw->eventHandler (fw, &prop, NULL, DESTROY_NOTIFY, NULL), -EINVAL);
+  EXPECT_EQ (custom_destroy_subplugin::calls.load (), 0U);
+
+  /* Unresolvable framework or non-class descriptors are refused. */
+  memset (&event_data, 0, sizeof (event_data));
+  event_data.data = &dummy;
+
+  prop.fwname = "no_such_cpp_subplugin";
+  EXPECT_EQ (fw->eventHandler (NULL, &prop, NULL, DESTROY_NOTIFY, &event_data), -EINVAL);
+  prop.fwname = NULL;
+  EXPECT_EQ (fw->eventHandler (NULL, &prop, NULL, DESTROY_NOTIFY, &event_data), -EINVAL);
+  EXPECT_EQ (fw->eventHandler (NULL, NULL, NULL, DESTROY_NOTIFY, &event_data), -EINVAL);
+
+  memcpy (&fw_copy, fw, sizeof (fw_copy));
+  fw_copy.subplugin_data = NULL;
+  EXPECT_EQ (fw->eventHandler (&fw_copy, &prop, NULL, DESTROY_NOTIFY, &event_data), -EINVAL);
+
+  memcpy (&fw_copy, fw, sizeof (fw_copy));
+  fw_copy.version = GST_TENSOR_FILTER_FRAMEWORK_V0;
+  EXPECT_EQ (fw->eventHandler (&fw_copy, &prop, NULL, DESTROY_NOTIFY, &event_data), -EINVAL);
+
+  EXPECT_EQ (custom_destroy_subplugin::calls.load (), 0U);
+
+  /* Resolving by framework name when tf == NULL dispatches to the empty object. */
+  prop.fwname = "custom_destroy_mock";
+  event_data.data = new guint8[4];
+  EXPECT_EQ (fw->eventHandler (NULL, &prop, NULL, DESTROY_NOTIFY, &event_data), 0);
+  EXPECT_EQ (custom_destroy_subplugin::calls.load (), 1U);
+  EXPECT_EQ (custom_destroy_subplugin::released.load (), 1U);
+  EXPECT_EQ (custom_destroy_subplugin::released_on_empty.load (), 1U);
 }
 
 /**

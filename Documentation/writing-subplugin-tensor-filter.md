@@ -188,6 +188,8 @@ A subplugin may handle the ```SUSPEND``` and ```RESUME``` events to release the 
 
 The ```is-updatable``` property asks the subplugin with a ```RELOAD_MODEL``` event that has no data (zero-filled for a C++ subplugin). The property stays ```TRUE``` unless the answer is ```-ENOENT```. When the property is set before the model is opened, a C++ subplugin is asked through the empty object it registered, so its ```eventHandler``` has to answer that event without a model and without changing that object, which every element shares.
 
+Wrapped output memory from ```allocate_in_invoke``` (or ```invoke_dynamic``` / ```invoke_async```) may also outlive ```close``` (for example, after a pipeline stops or during post-close async cleanup). In that case ```DESTROY_NOTIFY``` with non-null event data is sent to the registered empty object of a C++ subplugin, so its ```eventHandler``` must release the data without relying on per-instance state (or return ```-ENOENT``` to let ```tensor_filter``` call ```g_free```) and without changing the shared empty object.
+
 ## Writing one from scratch
 
 In normal usage cases, a subplugin exists as a shared library loaded dynamically (dlopen) by yet another shared library, ```tensor_filter```. By registering a ```tensor_filter``` object (a struct instance of GstTensorFilterFramework) with an init function, NNStreamer recognizes it with the given name. In the template code, it is registered with a function ```init_filter_${name}()```. For more information, refer to the doxygen entries of GstTensorFilterFramework in the header file.
