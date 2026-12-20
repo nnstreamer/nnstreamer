@@ -1542,6 +1542,20 @@ gst_tensor_transform_arithmetic (GstTensorTransform * filter,
       !gst_tensor_transform_check_per_channel (filter, in_info))
     return GST_FLOW_ERROR;
 
+  /**
+   * Convert from the parsed value once per tensor. Converting in place
+   * would let an integer tensor truncate operands for later tensors.
+   */
+  for (walk = filter->operators; walk; walk = g_slist_next (walk)) {
+    op_s = walk->data;
+    if (op_s->op == GTT_OP_TYPECAST)
+      continue;
+
+    op_s->operand = op_s->value;
+    if (!gst_tensor_data_typecast (&op_s->operand, out_info->type))
+      return GST_FLOW_ERROR;
+  }
+
 #ifdef HAVE_ORC
   if (filter->acceleration) {
     walk = filter->operators;
@@ -1555,10 +1569,8 @@ gst_tensor_transform_arithmetic (GstTensorTransform * filter,
       while (walk) {
         op_s = (tensor_transform_operator_s *) walk->data;
 
-        if (op_s->op != GTT_OP_TYPECAST) {
-          gst_tensor_data_typecast (&op_s->value, out_info->type);
-          orc_operator (outptr, num, &op_s->value, op_s->op);
-        }
+        if (op_s->op != GTT_OP_TYPECAST)
+          orc_operator (outptr, num, &op_s->operand, op_s->op);
 
         walk = g_slist_next (walk);
       }
@@ -1581,15 +1593,13 @@ gst_tensor_transform_arithmetic (GstTensorTransform * filter,
         }
 
         if (op_s->applying_ch == -1) {
-          gst_tensor_data_typecast (&op_s->value, out_info->type);
-          orc_operator (outptr, num, &op_s->value, op_s->op);
+          orc_operator (outptr, num, &op_s->operand, op_s->op);
         } else {
           for (i = 0; i < num / ch_offset; ++i) {
             tmp_outptr =
                 outptr + (ch_size * op_s->applying_ch +
                 ch_offset * i) * typesize;
-            gst_tensor_data_typecast (&op_s->value, out_info->type);
-            orc_operator (tmp_outptr, ch_size, &op_s->value, op_s->op);
+            orc_operator (tmp_outptr, ch_size, &op_s->operand, op_s->op);
           }
         }
         walk = g_slist_next (walk);
@@ -1636,11 +1646,9 @@ gst_tensor_transform_arithmetic (GstTensorTransform * filter,
               case GTT_OP_MUL:
               case GTT_OP_DIV:
               {
-                gst_tensor_data_typecast (&op_s->value, value.type);
-
                 if (op_s->applying_ch == (int) ch || op_s->applying_ch == -1) {
                   gst_tensor_transform_do_operator (filter, &value,
-                      &op_s->value, op_s->op);
+                      &op_s->operand, op_s->op);
                 }
                 break;
               }
@@ -1681,8 +1689,7 @@ gst_tensor_transform_arithmetic (GstTensorTransform * filter,
         case GTT_OP_ADD:
         case GTT_OP_MUL:
         case GTT_OP_DIV:
-          gst_tensor_data_typecast (&op_s->value, value.type);
-          gst_tensor_transform_do_operator (filter, &value, &op_s->value,
+          gst_tensor_transform_do_operator (filter, &value, &op_s->operand,
               op_s->op);
           break;
         default:
