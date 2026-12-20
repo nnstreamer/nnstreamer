@@ -1179,8 +1179,7 @@ decodeSsdPair (const gchar *size, float left, float right, uint32_t *frame)
   t.detections[SSD_LABELS + 1] = 6.0f;
 
   ret = priors != NULL && initSsdDecoder (decoder, &pdata, labels)
-        && decoder->setOption (&pdata, 4, size)
-        && decoder->setOption (&pdata, 2, priors)
+        && decoder->setOption (&pdata, 4, size) && decoder->setOption (&pdata, 2, priors)
         && acceptsConfig (decoder, &pdata, &t.config)
         && decodeFrame (decoder, &pdata, &t.config, t.input, frame);
 
