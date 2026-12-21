@@ -887,14 +887,19 @@ gst_tensor_aggregator_chain (GstPad * pad, GstObject * parent, GstBuffer * buf)
   concat = self->concat;
   frame_size = buf_size / frames_in;
 
-  if (frames_in == frames_out) {
-    /** push the incoming buffer (do concat if needed) */
+  adapter = gst_tensor_aggregator_get_adapter (self, buf);
+  g_assert (adapter != NULL);
+
+  /**
+   * Overlapping windows need the adapter even for equal buffer sizes.
+   * A previous frames-flush setting may also have left a partial window.
+   */
+  if (frames_in == frames_out &&
+      (frames_flush == 0 || frames_flush == frames_out) &&
+      gst_adapter_available (adapter) == 0) {
     return gst_tensor_aggregator_push (self, buf, frame_size, frames_out,
         frames_dim, concat);
   }
-
-  adapter = gst_tensor_aggregator_get_adapter (self, buf);
-  g_assert (adapter != NULL);
 
   duration = GST_BUFFER_DURATION (buf);
   if (GST_CLOCK_TIME_IS_VALID (duration)) {
@@ -1099,6 +1104,11 @@ gst_tensor_aggregator_parse_caps (GstTensorAggregator * self,
     GST_ERROR_OBJECT (self, "Cannot update dimension in output tensor");
     return FALSE;
   }
+
+  /* Retained frames must match the layout of the incoming tensor. */
+  if (self->tensor_configured &&
+      !gst_tensors_info_is_equal (&self->in_config.info, &config.info))
+    gst_tensor_aggregator_reset (self);
 
   gst_tensors_config_free (&self->in_config);
   gst_tensors_config_copy (&self->in_config, &config);
