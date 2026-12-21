@@ -10,12 +10,94 @@
 #include <gtest/gtest.h>
 #include <errno.h>
 #include <glib.h>
+#include <gst/check/gstharness.h>
 #include <unittest_util.h>
 
 #include <nnstreamer_plugin_api.h>
 #include <nnstreamer_plugin_api_filter.h>
 
 #define NNS_TENSOR_RATE_NAME "tensor_rate"
+
+/**
+ * @brief Exercise a 10 Hz output grid on an open segment with a nonzero base.
+ */
+static void
+_check_rate_end (GstClockTime last_pts, GstClockTime duration, guint expected)
+{
+  GstHarness *h = gst_harness_new (NNS_TENSOR_RATE_NAME);
+  g_object_set (h->element, "framerate", "10/1", "throttle", FALSE, NULL);
+  gst_harness_set_src_caps_str (h,
+      "other/tensor,type=(string)uint8,dimension=(string)1:1:1:1,framerate=(fraction)4/1");
+
+  GstSegment segment;
+  gst_segment_init (&segment, GST_FORMAT_TIME);
+  segment.base = GST_SECOND;
+  EXPECT_TRUE (gst_harness_push_event (h, gst_event_new_segment (&segment)));
+
+  auto push = [h] (GstClockTime pts, GstClockTime dur, guint8 value) {
+    GstBuffer *buf = gst_harness_create_buffer (h, 1);
+    gst_buffer_fill (buf, 0, &value, 1);
+    GST_BUFFER_PTS (buf) = pts;
+    GST_BUFFER_DURATION (buf) = dur;
+    EXPECT_EQ (gst_harness_push (h, buf), GST_FLOW_OK);
+  };
+  if (last_pts > 0)
+    push (0, last_pts, 1);
+  push (last_pts, duration, 2);
+  EXPECT_TRUE (gst_harness_push_event (h, gst_event_new_eos ()));
+  EXPECT_EQ (gst_harness_buffers_received (h), expected);
+
+  guint64 duplicates = 0;
+  g_object_get (h->element, "duplicate", &duplicates, NULL);
+  EXPECT_EQ (duplicates, expected - (last_pts > 0 ? 2U : 1U));
+  for (guint i = 0; i < expected; ++i) {
+    GstBuffer *buf = gst_harness_try_pull (h);
+    EXPECT_NE (buf, nullptr);
+    if (!buf)
+      break;
+    guint8 value = 0;
+    EXPECT_EQ (gst_buffer_extract (buf, 0, &value, 1), 1U);
+    EXPECT_EQ (value, (i == 0 && last_pts > 0) ? 1 : 2);
+    EXPECT_EQ (GST_BUFFER_PTS (buf), (GstClockTime) i * 100 * GST_MSECOND);
+    EXPECT_EQ (GST_BUFFER_DURATION (buf), (GstClockTime) 100 * GST_MSECOND);
+    EXPECT_EQ (!!GST_BUFFER_FLAG_IS_SET (buf, GST_BUFFER_FLAG_GAP),
+        i > (last_pts > 0 ? 1U : 0U));
+    gst_buffer_unref (buf);
+  }
+  gst_harness_teardown (h);
+}
+
+/**
+ * @brief A single frame lasting 250 ms covers 0, 100 and 200 ms.
+ */
+TEST (nnstreamerRateEnd, singleBuffer)
+{
+  _check_rate_end (0, 250 * GST_MSECOND, 3);
+}
+
+/**
+ * @brief A 130 ms input ending at 210 ms must not lose the 200 ms output.
+ */
+TEST (nnstreamerRateEnd, noTruncatedTail_n)
+{
+  _check_rate_end (130 * GST_MSECOND, 80 * GST_MSECOND, 3);
+}
+
+/**
+ * @brief A frame ending exactly at 200 ms must not produce a 200 ms output.
+ */
+TEST (nnstreamerRateEnd, noExtraFrame_n)
+{
+  _check_rate_end (80 * GST_MSECOND, 120 * GST_MSECOND, 2);
+}
+
+/**
+ * @brief An unknown duration must not cause repetitions.
+ */
+TEST (nnstreamerRateEnd, noDuration_n)
+{
+  _check_rate_end (0, GST_CLOCK_TIME_NONE, 1);
+}
 
 /**
  * @brief Test tensor_rate existence.
