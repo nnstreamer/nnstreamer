@@ -220,6 +220,31 @@ TEST_F (tensorDecoderImageLabeling, decodeMixedLineEndings)
 }
 
 /**
+ * @brief A carriage return without a following LF is part of the label.
+ */
+TEST_F (tensorDecoderImageLabeling, noStrippedCarriageReturn_n)
+{
+  GstTensorsConfig config;
+  float scores[NUM_LABELS];
+  gchar *label;
+
+  ASSERT_TRUE (g_file_set_contents (label_file, "a\nb\nca\rt\ndog\r", -1, NULL));
+  ASSERT_TRUE (decoder->setOption (&pdata, 0, label_file));
+  setConfig (&config, _NNS_FLOAT32, NUM_LABELS);
+
+  fillScores ((guint8 *) scores, _NNS_FLOAT32, NUM_LABELS, 2);
+  EXPECT_EQ (decode (&config, scores, &label), GST_FLOW_OK);
+  EXPECT_STREQ (label, "ca\rt");
+  g_free (label);
+
+  fillScores ((guint8 *) scores, _NNS_FLOAT32, NUM_LABELS, 3);
+  EXPECT_EQ (decode (&config, scores, &label), GST_FLOW_OK);
+  EXPECT_STREQ (label, "dog\r");
+  g_free (label);
+  gst_tensors_config_free (&config);
+}
+
+/**
  * @brief A blank CRLF line cannot supply a label for the winning score.
  */
 TEST_F (tensorDecoderImageLabeling, decodeBlankCrlfLabel_n)
