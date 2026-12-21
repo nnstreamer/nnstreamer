@@ -871,28 +871,25 @@ gst_tensor_rate_sink_event (GstBaseTransform * trans, GstEvent * event)
           count++;
         }
       } else if (self->prevbuf) {
-        /**
-         * Output at least one frame but if the buffer duration is valid, output
-         * enough frames to use the complete buffer duration
-         */
-        if (GST_BUFFER_DURATION_IS_VALID (self->prevbuf)) {
-          GstClockTime end_ts =
-              self->next_ts + GST_BUFFER_DURATION (self->prevbuf);
+        GstClockTime duration = GST_BUFFER_DURATION (self->prevbuf);
+        GstClockTime end_ts = GST_CLOCK_TIME_NONE;
 
-          while (res == GST_FLOW_OK && count <= MAGIC_LIMIT &&
-              ((GST_CLOCK_TIME_IS_VALID (self->segment.stop)
-                      && GST_CLOCK_TIME_IS_VALID (self->next_ts)
-                      && self->next_ts - self->segment.base < end_ts)
-                  || count < 1)) {
-            res =
-                gst_tensor_rate_flush_prev (self, count > 0,
-                GST_CLOCK_TIME_NONE);
-            count++;
-          }
-        } else {
-          res = gst_tensor_rate_flush_prev (self, FALSE, GST_CLOCK_TIME_NONE);
-          count = 1;
-        }
+        /**
+         * Both timestamps include the segment base. End the interval at the
+         * last input timestamp plus its duration, not at the next output
+         * timestamp plus that duration. Always emit the stored buffer once.
+         */
+        if (GST_CLOCK_TIME_IS_VALID (duration) &&
+            duration < GST_CLOCK_TIME_NONE - self->prev_ts)
+          end_ts = self->prev_ts + duration;
+
+        do {
+          res = gst_tensor_rate_flush_prev (self, count > 0,
+              GST_CLOCK_TIME_NONE);
+          count++;
+        } while (res == GST_FLOW_OK && count <= MAGIC_LIMIT &&
+            self->to_rate_numerator > 0 && GST_CLOCK_TIME_IS_VALID (end_ts) &&
+            self->next_ts < end_ts);
       }
 
       if (count > 1) {
