@@ -19,13 +19,15 @@
 #define NNS_TENSOR_RATE_NAME "tensor_rate"
 
 /**
- * @brief Exercise a 10 Hz output grid on an open segment with a nonzero base.
+ * @brief Exercise the end of the stream on an open segment with a nonzero base.
  */
 static void
-_check_rate_end (GstClockTime last_pts, GstClockTime duration, guint expected)
+_check_rate_end (GstClockTime last_pts, GstClockTime duration, guint expected,
+    bool variable_rate = false)
 {
   GstHarness *h = gst_harness_new (NNS_TENSOR_RATE_NAME);
-  g_object_set (h->element, "framerate", "10/1", "throttle", FALSE, NULL);
+  g_object_set (h->element, "framerate", variable_rate ? "0/1" : "10/1",
+      "throttle", FALSE, NULL);
   gst_harness_set_src_caps_str (h,
       "other/tensor,type=(string)uint8,dimension=(string)1:1:1:1,framerate=(fraction)4/1");
 
@@ -59,7 +61,8 @@ _check_rate_end (GstClockTime last_pts, GstClockTime duration, guint expected)
     EXPECT_EQ (gst_buffer_extract (buf, 0, &value, 1), 1U);
     EXPECT_EQ (value, (i == 0 && last_pts > 0) ? 1 : 2);
     EXPECT_EQ (GST_BUFFER_PTS (buf), (GstClockTime) i * 100 * GST_MSECOND);
-    EXPECT_EQ (GST_BUFFER_DURATION (buf), (GstClockTime) 100 * GST_MSECOND);
+    EXPECT_EQ (GST_BUFFER_DURATION (buf),
+        variable_rate ? duration : (GstClockTime) 100 * GST_MSECOND);
     EXPECT_EQ (!!GST_BUFFER_FLAG_IS_SET (buf, GST_BUFFER_FLAG_GAP),
         i > (last_pts > 0 ? 1U : 0U));
     gst_buffer_unref (buf);
@@ -97,6 +100,14 @@ TEST (nnstreamerRateEnd, noExtraFrame_n)
 TEST (nnstreamerRateEnd, noDuration_n)
 {
   _check_rate_end (0, GST_CLOCK_TIME_NONE, 1);
+}
+
+/**
+ * @brief With no fixed output rate, keep the original duration without gaps.
+ */
+TEST (nnstreamerRateEnd, noVariableRateDuplicates_n)
+{
+  _check_rate_end (0, 250 * GST_MSECOND, 1, true);
 }
 
 /**
