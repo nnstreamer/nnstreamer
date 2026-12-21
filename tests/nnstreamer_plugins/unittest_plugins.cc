@@ -19119,7 +19119,7 @@ _check_initial_pad_segments (GstHarness *h, gsize size, GstFormat format)
       EXPECT_EQ (gst_event_get_seqnum (stored), seqnum);
       EXPECT_TRUE (gst_segment_is_equal (actual, &segment));
       EXPECT_EQ (gst_segment_to_running_time (actual, GST_FORMAT_TIME, 9 * GST_SECOND),
-          4 * GST_SECOND);
+          (GstClockTime) 4 * GST_SECOND);
     } else {
       EXPECT_EQ (actual->start, 0U);
       EXPECT_EQ (actual->base, 0U);
