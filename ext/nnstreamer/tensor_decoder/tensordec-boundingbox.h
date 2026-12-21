@@ -223,6 +223,30 @@ typedef struct {
 } detectedObject;
 
 /**
+ * @brief Calculate intersection over union for axis-aligned boxes.
+ */
+static inline gfloat
+iou (const detectedObject *a, const detectedObject *b)
+{
+  if (a->width <= 0 || a->height <= 0 || b->width <= 0 || b->height <= 0)
+    return 0.0f;
+
+  /* Width and height are lengths, so the right and bottom edges are exclusive. */
+  int x1 = MAX (a->x, b->x);
+  int y1 = MAX (a->y, b->y);
+  gint64 x2 = MIN ((gint64) a->x + a->width, (gint64) b->x + b->width);
+  gint64 y2 = MIN ((gint64) a->y + a->height, (gint64) b->y + b->height);
+  if (x2 <= x1 || y2 <= y1)
+    return 0.0f;
+
+  double inter = (double) (x2 - x1) * (y2 - y1);
+  double areaA = (double) a->width * a->height;
+  double areaB = (double) b->width * b->height;
+
+  return (gfloat) (inter / (areaA + areaB - inter));
+}
+
+/**
  * @brief check the num_tensors is valid
  * @param[in] config The structure of tensors info to check.
  * @param[in] limit The limit of tensors number.
