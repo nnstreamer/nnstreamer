@@ -27,6 +27,8 @@
 #include <nnstreamer_subplugin.h>
 #include <nnstreamer_util.h>
 
+#include "../../ext/nnstreamer/tensor_decoder/tensordec-boundingbox.h"
+
 #define OV_DESC_SIZE (7U)
 #define OV_DETECTION_MAX (200U)
 #define OV_TENSOR_ELEMENTS (OV_DESC_SIZE * OV_DETECTION_MAX)
@@ -1240,6 +1242,33 @@ TEST (tensorDecoderBoundingBox, ssdLargeBoxOverlap_n)
   ASSERT_TRUE (decodeSsdPair ("131072:131072", 0, 2.5f, frame));
   EXPECT_EQ (row[BOX_OUT_WIDTH / 4], 0U);
   EXPECT_NE (row[BOX_OUT_WIDTH * 3 / 8], 0U);
+}
+
+/**
+ * @brief Identical boxes overlap fully even when both endpoints exceed INT_MAX.
+ */
+TEST (tensorDecoderBoundingBox, iouLargeEndpoints_n)
+{
+  detectedObject a = {};
+  a.x = a.y = G_MAXINT - 20;
+  a.width = a.height = 100;
+  detectedObject b = a;
+
+  EXPECT_FLOAT_EQ (iou (&a, &b), 1.0f);
+}
+
+/**
+ * @brief Two negative intersection lengths must not form a positive area.
+ */
+TEST (tensorDecoderBoundingBox, iouDiagonallySeparated_n)
+{
+  detectedObject a = {};
+  a.width = a.height = 2;
+  detectedObject b = a;
+  b.x = b.y = 4;
+
+  EXPECT_FLOAT_EQ (iou (&a, &b), 0.0f);
+  EXPECT_FLOAT_EQ (iou (&b, &a), 0.0f);
 }
 
 /**
