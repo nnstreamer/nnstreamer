@@ -2513,6 +2513,17 @@ gst_tensor_transform_convert_dimension (GstTensorTransform * filter,
 
         for (i = 0; i < NNS_TENSOR_PADDING_RANK_LIMIT; i++)
           out_info->dimension[i] = (guint) dim[i];
+      } else if (in_info->dimension[0] != 0) {
+        /* Remove padding from the downstream shape, not from open caps. */
+        for (i = 0; i < NNS_TENSOR_PADDING_RANK_LIMIT; i++) {
+          guint pad = filter->data_padding.pad[2 * i] +
+              filter->data_padding.pad[2 * i + 1];
+
+          if (pad > 0 && in_info->dimension[i] <= pad)
+            return FALSE;
+
+          out_info->dimension[i] = in_info->dimension[i] - pad;
+        }
       }
       break;
     default:
@@ -2582,6 +2593,7 @@ gst_tensor_transform_transform_caps (GstBaseTransform * trans,
     GstTensorsConfig in_config, out_config;
     GstTensorInfo *in_info, *out_info;
     GstCaps *out_caps;
+    gboolean possible = TRUE;
 
     structure = gst_caps_get_structure (caps, i);
     gst_tensors_config_from_structure (&in_config, structure);
@@ -2596,12 +2608,16 @@ gst_tensor_transform_transform_caps (GstBaseTransform * trans,
           in_info = gst_tensors_info_get_nth_info (&in_config.info, j);
           out_info = gst_tensors_info_get_nth_info (&out_config.info, j);
 
-          gst_tensor_transform_convert_dimension (filter, direction,
-              j, in_info, out_info);
+          if (!gst_tensor_transform_convert_dimension (filter, direction,
+                  j, in_info, out_info) && direction == GST_PAD_SRC) {
+            possible = FALSE;
+            break;
+          }
         }
       }
 
-      out_caps = gst_tensor_pad_possible_caps_from_config (pad, &out_config);
+      out_caps = possible ?
+          gst_tensor_pad_possible_caps_from_config (pad, &out_config) : NULL;
     }
 
     if (out_caps) {

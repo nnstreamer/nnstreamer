@@ -2435,6 +2435,78 @@ TEST (testTensorTransform, paddingChangeFlexibleOutput)
 }
 
 /**
+ * @brief Query the unpadded input from a fixed output, and reject the
+ *        already padded dimension as an input.
+ */
+TEST (testTensorTransform, paddingReverseCaps_n)
+{
+  GstHarness *h = gst_harness_new ("tensor_transform");
+  ASSERT_NE (h, nullptr);
+  g_object_set (h->element, "mode", GTT_PADDING, "option", "left:1,right:2", NULL);
+  gst_harness_set_sink_caps_str (h, "other/tensor,type=uint8,dimension=(string)6:2,framerate=0/1");
+
+  GstCaps *caps = gst_pad_peer_query_caps (h->srcpad, NULL);
+  ASSERT_NE (caps, nullptr);
+  GstCaps *input = gst_caps_from_string ("other/tensor,dimension=(string)3:2");
+  GstCaps *output = gst_caps_from_string ("other/tensor,dimension=(string)6:2");
+  EXPECT_TRUE (gst_caps_can_intersect (caps, input));
+  EXPECT_FALSE (gst_caps_can_intersect (caps, output));
+  gst_caps_unref (input);
+  gst_caps_unref (output);
+  gst_caps_unref (caps);
+  gst_harness_teardown (h);
+}
+
+/**
+ * @brief Discard impossible output sizes without losing the other choices.
+ */
+TEST (testTensorTransform, paddingReverseTooSmall_n)
+{
+  GstHarness *h = gst_harness_new ("tensor_transform");
+  ASSERT_NE (h, nullptr);
+  g_object_set (h->element, "mode", GTT_PADDING, "option", "top:2,bottom:1", NULL);
+  gst_harness_set_sink_caps_str (h,
+      "other/tensor,type=uint8,dimension=(string)4:3,framerate=0/1;"
+      "other/tensor,type=uint8,dimension=(string)4:2,framerate=0/1;"
+      "other/tensor,type=uint8,dimension=(string)4:8,framerate=0/1");
+
+  GstCaps *caps = gst_pad_peer_query_caps (h->srcpad, NULL);
+  ASSERT_NE (caps, nullptr);
+  GstCaps *valid = gst_caps_from_string ("other/tensor,dimension=(string)4:5");
+  GstCaps *invalid = gst_caps_from_string (
+      "other/tensor,dimension=(string)4:3;other/tensor,dimension=(string)4:2");
+  EXPECT_TRUE (gst_caps_can_intersect (caps, valid));
+  EXPECT_FALSE (gst_caps_can_intersect (caps, invalid));
+  gst_caps_unref (valid);
+  gst_caps_unref (invalid);
+  gst_caps_unref (caps);
+  gst_harness_teardown (h);
+}
+
+/**
+ * @brief Reverse NHWC padding on only the selected tensor.
+ */
+TEST (testTensorTransform, paddingReverseApply)
+{
+  GstHarness *h = gst_harness_new ("tensor_transform");
+  ASSERT_NE (h, nullptr);
+  g_object_set (h->element, "mode", GTT_PADDING, "option",
+      "left:1,top:2,front:3,layout:NHWC", "apply", "1", NULL);
+  gst_harness_set_sink_caps_str (h,
+      "other/tensors,format=static,num_tensors=2,"
+      "types=(string)\"uint8,uint8\",dimensions=(string)\"2:3:4,8:8:8\",framerate=0/1");
+
+  GstCaps *caps = gst_pad_peer_query_caps (h->srcpad, NULL);
+  ASSERT_NE (caps, nullptr);
+  GstCaps *input = gst_caps_from_string (
+      "other/tensors,format=static,dimensions=(string)\"2:3:4,5:6:7\"");
+  EXPECT_TRUE (gst_caps_can_intersect (caps, input));
+  gst_caps_unref (input);
+  gst_caps_unref (caps);
+  gst_harness_teardown (h);
+}
+
+/**
  * @brief Pad a static uint8 input filled by _new_uint8_sequence() (#4960 G7).
  * @param dimension the input dimension string
  * @param option the padding option
