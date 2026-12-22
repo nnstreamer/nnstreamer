@@ -443,7 +443,7 @@ nms (GArray *results, gfloat threshold, bounding_box_modes mode)
           if (mode == YOLOV8_ORIENTED_BOUNDING_BOX) {
             iou_value = iou_obb (a, b);
           } else {
-            iou_value = iou (a, b);
+            iou_value = bbox_iou (a, b);
           }
           if (iou_value > threshold) {
             b->valid = FALSE;
