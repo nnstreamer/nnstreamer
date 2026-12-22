@@ -1254,7 +1254,7 @@ TEST (tensorDecoderBoundingBox, iouLargeEndpoints_n)
   a.width = a.height = 100;
   detectedObject b = a;
 
-  EXPECT_FLOAT_EQ (iou (&a, &b), 1.0f);
+  EXPECT_FLOAT_EQ (bbox_iou (&a, &b), 1.0f);
 }
 
 /**
@@ -1267,8 +1267,8 @@ TEST (tensorDecoderBoundingBox, iouDiagonallySeparated_n)
   detectedObject b = a;
   b.x = b.y = 4;
 
-  EXPECT_FLOAT_EQ (iou (&a, &b), 0.0f);
-  EXPECT_FLOAT_EQ (iou (&b, &a), 0.0f);
+  EXPECT_FLOAT_EQ (bbox_iou (&a, &b), 0.0f);
+  EXPECT_FLOAT_EQ (bbox_iou (&b, &a), 0.0f);
 }
 
 /**

@@ -226,7 +226,7 @@ typedef struct {
  * @brief Calculate intersection over union for axis-aligned boxes.
  */
 static inline gfloat
-iou (const detectedObject *a, const detectedObject *b)
+bbox_iou (const detectedObject *a, const detectedObject *b)
 {
   if (a->width <= 0 || a->height <= 0 || b->width <= 0 || b->height <= 0)
     return 0.0f;
