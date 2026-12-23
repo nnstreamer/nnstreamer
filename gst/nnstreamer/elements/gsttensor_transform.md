@@ -34,11 +34,12 @@ title: tensor_transform
     - (0): dimchg
       - A mode for changing tensor dimensions
       - An option should be provided as option=FROM_DIM:TO_DIM (with a regex, ^([0-9]|1[0-5]):([0-9]|1[0-5])$, where NNS_TENSOR_RANK_LIMIT is 16).
-      - FROM_DIM should be less than TO_DIM, and the incoming tensor should have a TO_DIM-th dimension.
-      - Example: Move 1st dim to 2nd dim (i.e., [a][H][W][C] ==> [a][C][H][W])
+      - Both indices are zero-based, starting at the innermost dimension. Move the axis at FROM_DIM to TO_DIM, keeping the other axes in their original order. Both axes must exist in the input tensor.
+      - For example, `0:2` moves `C:W:H:N` to `W:H:C:N`. Use `2:0` to interleave the channels again.
 
         ```bash
-        ... ! tensor_converter ! tensor_transform mode=dimchg option=0:2 ! ...
+        ... ! tensor_transform mode=dimchg option=0:2 ! ...
+        ... ! tensor_transform mode=dimchg option=2:0 ! ...
         ```
 
     - (1): typecast
