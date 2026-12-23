@@ -1914,6 +1914,32 @@ gst_tensor_transform_stand (GstTensorTransform * filter,
 }
 
 /**
+ * @brief Truncate a clamp bound only if it fits in a signed 64-bit sample.
+ */
+static gint64
+clamp_int64_bound (gdouble bound)
+{
+  if (bound <= (gdouble) G_MININT64)
+    return G_MININT64;
+  if (bound >= (gdouble) G_MAXINT64)
+    return G_MAXINT64;
+  return (gint64) bound;
+}
+
+/**
+ * @brief Saturate an unsigned clamp bound before converting it to an integer.
+ */
+static guint64
+clamp_uint64_bound (gdouble bound)
+{
+  if (bound <= 0)
+    return 0;
+  if (bound >= (gdouble) G_MAXUINT64)
+    return G_MAXUINT64;
+  return (guint64) bound;
+}
+
+/**
  * @brief subrouting for tensor-transform, "clamp" case.
  *        : pixel = if (pixel > max) ? max :
  *                  if (pixel < min) ? min : pixel
@@ -1936,6 +1962,35 @@ gst_tensor_transform_clamp (GstTensorTransform * filter,
   in_element_size = gst_tensor_get_element_size (in_info->type);
   out_element_size = gst_tensor_get_element_size (out_info->type);
   num = gst_tensor_get_element_count (in_info->dimension);
+
+  /* Adjacent integers beyond 2^53 can map to the same double. */
+  if (in_info->type == _NNS_INT64) {
+    const gint64 low = clamp_int64_bound (filter->data_clamp.min);
+    const gint64 high = clamp_int64_bound (filter->data_clamp.max);
+
+    for (i = 0; i < num; ++i) {
+      gint64 value;
+
+      memcpy (&value, inptr + i * sizeof (value), sizeof (value));
+      value = CLAMP (value, low, high);
+      memcpy (outptr + i * sizeof (value), &value, sizeof (value));
+    }
+    return GST_FLOW_OK;
+  }
+
+  if (in_info->type == _NNS_UINT64) {
+    const guint64 low = clamp_uint64_bound (filter->data_clamp.min);
+    const guint64 high = clamp_uint64_bound (filter->data_clamp.max);
+
+    for (i = 0; i < num; ++i) {
+      guint64 value;
+
+      memcpy (&value, inptr + i * sizeof (value), sizeof (value));
+      value = CLAMP (value, low, high);
+      memcpy (outptr + i * sizeof (value), &value, sizeof (value));
+    }
+    return GST_FLOW_OK;
+  }
 
   for (i = 0; i < num; ++i) {
     data_idx = in_element_size * i;
