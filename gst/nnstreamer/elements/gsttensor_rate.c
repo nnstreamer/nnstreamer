@@ -509,6 +509,22 @@ gst_tensor_rate_transform_ip (GstBaseTransform * trans, GstBuffer * buffer)
 
   self->in++;
 
+  intime = in_ts + self->segment.base;
+
+  /* A dropped input must not supply the timestamp of the next buffer. */
+  if (self->prevbuf && intime < self->prev_ts) {
+    silent_debug (self, "The new buffer (%" GST_TIME_FORMAT ") is before "
+        "the previous buffer (%" GST_TIME_FORMAT
+        "). Dropping new buffer.", GST_TIME_ARGS (intime),
+        GST_TIME_ARGS (self->prev_ts));
+    self->drop++;
+
+    if (!self->silent)
+      gst_tensor_rate_notify_drop (self);
+
+    return GST_BASE_TRANSFORM_FLOW_DROPPED;
+  }
+
   /* update the last timestamp */
   self->last_ts = in_ts;
   if (GST_CLOCK_TIME_IS_VALID (in_dur))
@@ -516,8 +532,6 @@ gst_tensor_rate_transform_ip (GstBaseTransform * trans, GstBuffer * buffer)
 
   silent_debug (self, "got buffer with timestamp %" GST_TIME_FORMAT,
       GST_TIME_ARGS (in_ts));
-
-  intime = in_ts + self->segment.base;
 
   /* let's send a QoS event even if pass-through is used on the same caps */
   if (gst_base_transform_is_passthrough (trans)) {
@@ -549,20 +563,6 @@ gst_tensor_rate_transform_ip (GstBaseTransform * trans, GstBuffer * buffer)
         GST_TIME_FORMAT " outgoing ts %" GST_TIME_FORMAT,
         GST_TIME_ARGS (prevtime), GST_TIME_ARGS (intime),
         GST_TIME_ARGS (self->next_ts));
-
-    /* drop new buffer if it's before previous one */
-    if (intime < prevtime) {
-      silent_debug (self, "The new buffer (%" GST_TIME_FORMAT ") is before "
-          "the previous buffer (%" GST_TIME_FORMAT
-          "). Dropping new buffer.", GST_TIME_ARGS (intime),
-          GST_TIME_ARGS (prevtime));
-      self->drop++;
-
-      if (!self->silent)
-        gst_tensor_rate_notify_drop (self);
-
-      return GST_BASE_TRANSFORM_FLOW_DROPPED;
-    }
 
     /* got 2 buffers, see which one is the best */
     do {
@@ -833,6 +833,7 @@ gst_tensor_rate_sink_event (GstBaseTransform * trans, GstEvent * event)
       self->base_ts = 0;
       self->out_frame_count = 0;
       self->next_ts = GST_CLOCK_TIME_NONE;
+      self->last_ts = GST_CLOCK_TIME_NONE;
 
       gst_segment_copy_into (&segment, &self->segment);
 
