@@ -1056,17 +1056,14 @@ _gst_tensor_converter_chain_chunk (GstTensorConverter * self,
      * current input contributes only one frame.
      */
     if (have_framerate) {
-      if (GST_CLOCK_TIME_IS_VALID (pts)) {
-        pts +=
-            gst_util_uint64_scale_int (pts_dist * config->rate_d, GST_SECOND,
-            config->rate_n * frame_size);
-      }
+      /* The byte rate can exceed G_MAXINT even for 1080p RGB at 60000/1001. */
+      guint64 num = GST_SECOND * config->rate_d;
+      guint64 denom = (guint64) config->rate_n * frame_size;
 
-      if (GST_CLOCK_TIME_IS_VALID (dts)) {
-        dts +=
-            gst_util_uint64_scale_int (dts_dist * config->rate_d, GST_SECOND,
-            config->rate_n * frame_size);
-      }
+      if (GST_CLOCK_TIME_IS_VALID (pts))
+        pts += gst_util_uint64_scale (pts_dist, num, denom);
+      if (GST_CLOCK_TIME_IS_VALID (dts))
+        dts += gst_util_uint64_scale (dts_dist, num, denom);
     }
 
     outbuf = gst_adapter_take_buffer (adapter, out_size);

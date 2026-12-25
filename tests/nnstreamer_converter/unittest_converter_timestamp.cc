@@ -1102,6 +1102,31 @@ TEST (tensorConverterTimestampPipeline, octetWithoutDimension_n)
       GST_MESSAGE_ERROR);
 }
 
+/**
+ * @brief A fractional video rate times the frame size can exceed G_MAXINT.
+ */
+TEST (tensorConverterTimestamp, aggregateFractionalVideoRate)
+{
+  GstHarness *h = harness_new_full (
+      "video/x-raw,format=RGB,width=1920,height=1080,framerate=60000/1001", TRUE, 2);
+  const GstClockTime duration = gst_util_uint64_scale (GST_SECOND, 1001, 60000);
+
+  for (guint i = 0; i < 2; i++) {
+    GstBuffer *in = gst_harness_create_buffer (h, 1920 * 1080 * 3);
+    GST_BUFFER_PTS (in) = GST_BUFFER_DTS (in) = i * duration;
+    GST_BUFFER_DURATION (in) = duration;
+    ASSERT_EQ (gst_harness_push (h, in), GST_FLOW_OK);
+  }
+
+  GstBuffer *out = gst_harness_try_pull (h);
+  ASSERT_NE (out, nullptr);
+  EXPECT_EQ (GST_BUFFER_PTS (out), 0U);
+  EXPECT_EQ (GST_BUFFER_DTS (out), 0U);
+  EXPECT_EQ (GST_BUFFER_DURATION (out), 2 * duration);
+  gst_buffer_unref (out);
+  gst_harness_teardown (h);
+}
+
 #ifndef NO_AUDIO
 /**
  * @brief Push consecutive mono samples with one millisecond per frame.
