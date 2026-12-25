@@ -2566,24 +2566,57 @@ static GstCaps *
 gst_tensor_transform_short_padding_caps (GstTensorTransform *filter,
     GstPad *pad, GstTensorsConfig *config, GstCaps *caps)
 {
-  guint rank, i;
+  const guint padded = gst_tensor_transform_padded_rank (filter);
+  guint ranks[NNS_TENSOR_SIZE_LIMIT], choices[NNS_TENSOR_SIZE_LIMIT];
+  guint i, j, combinations = 1;
 
-  for (rank = gst_tensor_transform_padded_rank (filter); rank > 1; rank--) {
-    gboolean shortened = FALSE;
+  if (config->info.num_tensors > NNS_TENSOR_SIZE_LIMIT)
+    return caps;
+
+  /* Each selected tensor can omit its own trailing unit axes. */
+  for (i = 0; i < config->info.num_tensors; i++) {
+    GstTensorInfo *info = gst_tensors_info_get_nth_info (&config->info, i);
+    guint rank = gst_tensor_dimension_get_rank (info->dimension);
+
+    ranks[i] = rank;
+    if (rank <= padded && gst_tensor_transform_is_applied (filter, i)) {
+      while (rank > 1 && info->dimension[rank - 1] == 1)
+        rank--;
+    }
+    choices[i] = ranks[i] - rank + 1;
+    combinations *= choices[i];
+
+    /** All dimensions share one string. Avoid exponential caps expansion
+     * on large batches. Keep type/count/rate and let set_caps validate
+     * the actual input by computing its padded output. */
+    if (combinations > 256) {
+      for (j = 0; j < gst_caps_get_size (caps); j++) {
+        GstStructure *st = gst_caps_get_structure (caps, j);
+
+        if (gst_structure_has_field (st, "dimensions"))
+          gst_structure_remove_field (st, "dimensions");
+      }
+      return caps;
+    }
+  }
+
+  /* The caller already emitted the full-rank combination (zero). */
+  for (j = 1; j < combinations; j++) {
     GstCaps *alt;
+    guint index = j;
 
     for (i = 0; i < config->info.num_tensors; i++) {
-      GstTensorInfo *info = gst_tensors_info_get_nth_info (&config->info, i);
+      GstTensorInfo *info;
+      guint omit, k;
 
-      if (gst_tensor_transform_is_applied (filter, i) &&
-          info->dimension[rank] == 0 && info->dimension[rank - 1] == 1) {
-        info->dimension[rank - 1] = 0;
-        shortened = TRUE;
-      }
+      if (choices[i] == 1)
+        continue;
+      info = gst_tensors_info_get_nth_info (&config->info, i);
+      omit = index % choices[i];
+      index /= choices[i];
+      for (k = 0; k < choices[i] - 1; k++)
+        info->dimension[ranks[i] - 1 - k] = k < omit ? 0 : 1;
     }
-
-    if (!shortened)
-      break;
 
     alt = gst_tensor_pad_possible_caps_from_config (pad, config);
     if (alt)

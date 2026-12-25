@@ -2582,6 +2582,69 @@ TEST (testTensorTransform, paddingReverseSelectedRank_n)
 }
 
 /**
+ * @brief Each padded tensor may omit a different number of trailing ones.
+ */
+TEST (testTensorTransform, paddingReverseMixedRanks)
+{
+  GstCaps *output = gst_caps_from_string (
+      "other/tensors,format=static,num_tensors=2,types=(string)\"uint8,uint8\","
+      "dimensions=(string)\"4:3:2,6:1:2\",framerate=0/1");
+
+  for (const gchar *shape :
+      { "4:3:1,6:1:1", "4:3:1,6:1", "4:3:1,6", "4:3,6:1:1", "4:3,6:1", "4:3,6" }) {
+    GstElement *pipeline = gst_pipeline_new (NULL);
+    GstElement *src = gst_element_factory_make ("fakesrc", NULL);
+    GstElement *transform = gst_element_factory_make ("tensor_transform", NULL);
+    GstElement *sink = gst_element_factory_make ("fakesink", NULL);
+    gst_bin_add_many (GST_BIN (pipeline), src, transform, sink, NULL);
+    g_object_set (transform, "mode", GTT_PADDING, "option", "front:1", NULL);
+    ASSERT_TRUE (gst_element_link_filtered (transform, sink, output));
+
+    GstCaps *input = gst_caps_copy (output);
+    gst_caps_set_simple (input, "dimensions", G_TYPE_STRING, shape, NULL);
+    GstPad *pad = gst_element_get_static_pad (transform, "sink");
+    GstCaps *caps = gst_pad_query_caps (pad, NULL);
+    EXPECT_TRUE (gst_caps_can_intersect (caps, input)) << shape;
+    EXPECT_TRUE (gst_element_link_filtered (src, transform, input)) << shape;
+    gst_caps_unref (caps);
+    gst_object_unref (pad);
+    gst_caps_unref (input);
+    gst_object_unref (pipeline);
+  }
+  gst_caps_unref (output);
+}
+
+/**
+ * @brief Do not expand 3^6 shape strings. Check the actual shape in set_caps.
+ */
+TEST (testTensorTransform, paddingReverseLargeBatch_n)
+{
+  GstHarness *h = gst_harness_new ("tensor_transform");
+  ASSERT_NE (h, nullptr);
+  g_object_set (h->element, "mode", GTT_PADDING, "option", "front:1", NULL);
+  GstCaps *output = gst_caps_from_string (
+      "other/tensors,format=static,num_tensors=6,framerate=0/1,"
+      "types=(string)\"uint8,uint8,uint8,uint8,uint8,uint8\","
+      "dimensions=(string)\"1:1:2,2:1:2,3:1:2,4:1:2,5:1:2,6:1:2\"");
+  gst_harness_set_sink_caps (h, gst_caps_ref (output));
+  GstCaps *caps = gst_pad_peer_query_caps (h->srcpad, NULL);
+  ASSERT_NE (caps, nullptr);
+  EXPECT_LT (gst_caps_get_size (caps), 10U);
+  GstCaps *input = gst_caps_copy (output);
+  gst_caps_set_simple (input, "dimensions", G_TYPE_STRING, "1,2:1,3:1:1,4,5:1,6", NULL);
+  EXPECT_TRUE (gst_caps_can_intersect (caps, input));
+  GstBaseTransform *trans = GST_BASE_TRANSFORM (h->element);
+  auto klass = GST_BASE_TRANSFORM_GET_CLASS (trans);
+  EXPECT_TRUE (klass->set_caps (trans, input, output));
+  gst_caps_set_simple (input, "dimensions", G_TYPE_STRING, "1,2:1,3:1:1,4,5:1,7", NULL);
+  EXPECT_FALSE (klass->set_caps (trans, input, output));
+  gst_caps_unref (input);
+  gst_caps_unref (caps);
+  gst_caps_unref (output);
+  gst_harness_teardown (h);
+}
+
+/**
  * @brief Pad a static uint8 input filled by _new_uint8_sequence() (#4960 G7).
  * @param dimension the input dimension string
  * @param option the padding option
