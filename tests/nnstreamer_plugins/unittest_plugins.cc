@@ -1168,6 +1168,68 @@ TEST (testTensorTransform, standProperties5_n)
 }
 
 /**
+ * @brief Check dc-average in the actual element, including output type conversion.
+ */
+template <typename T, typename U, size_t N>
+static void
+check_dc_average (const gchar *caps, const gchar *option, const T (&samples)[N],
+    const U (&expected)[N])
+{
+  GstHarness *h = gst_harness_new ("tensor_transform");
+  ASSERT_NE (h, nullptr);
+  g_object_set (h->element, "mode", GTT_STAND, "option", option, NULL);
+  gst_harness_set_src_caps_str (h, caps);
+  GstBuffer *input = gst_harness_create_buffer (h, sizeof (samples));
+  gst_buffer_fill (input, 0, samples, sizeof (samples));
+  ASSERT_EQ (gst_harness_push (h, input), GST_FLOW_OK);
+  GstBuffer *output = gst_harness_try_pull (h);
+  ASSERT_NE (output, nullptr);
+  U actual[N];
+  ASSERT_EQ (gst_buffer_get_size (output), sizeof (actual));
+  ASSERT_EQ (gst_buffer_extract (output, 0, actual, sizeof (actual)), sizeof (actual));
+  for (size_t i = 0; i < N; ++i)
+    EXPECT_DOUBLE_EQ (actual[i], expected[i]) << i;
+  gst_buffer_unref (output);
+  gst_harness_teardown (h);
+}
+
+/**
+ * @brief A common offset must not erase the differences between adjacent samples.
+ */
+TEST (testTensorTransform, standSignedOffset)
+{
+  const gint64 base = G_GINT64_CONSTANT (1) << 53;
+  const gdouble expected[] = { -1, 0, 1 };
+  for (gint64 start : { (gint64) 0, base, -base - 2, G_MININT64, G_MAXINT64 - 2 }) {
+    const gint64 data[] = { start, start + 1, start + 2 };
+    check_dc_average ("other/tensor,type=int64,dimension=(string)3,framerate=0/1",
+        "dc-average:float64", data, expected);
+  }
+}
+
+/**
+ * @brief Channel means can differ by nearly the entire unsigned range.
+ */
+TEST (testTensorTransform, standUnsignedChannels)
+{
+  const guint64 data[] = { G_MAXUINT64, 0, G_MAXUINT64 - 1, 3 };
+  const gfloat expected[] = { 0.5f, -1.5f, -0.5f, 1.5f };
+  check_dc_average ("other/tensor,type=uint64,dimension=(string)2:2,framerate=0/1",
+      "dc-average:float32,per-channel:true", data, expected);
+}
+
+/**
+ * @brief The exact mean is -1/3 even though the endpoints round to opposites.
+ */
+TEST (testTensorTransform, standSignedFullRange)
+{
+  const gint64 data[] = { G_MININT64, 0, G_MAXINT64 };
+  const gdouble expected[] = { (gdouble) G_MININT64, 1.0 / 3, (gdouble) G_MAXINT64 };
+  check_dc_average ("other/tensor,type=int64,dimension=(string)3,framerate=0/1",
+      "dc-average:float64", data, expected);
+}
+
+/**
  * @brief Test set_caps failure when mode/option is never configured (#4103)
  */
 TEST (testTensorTransform, setCapsNotConfigured_n)
