@@ -27,6 +27,8 @@
 #include <nnstreamer_subplugin.h>
 #include <nnstreamer_util.h>
 
+#include "../../ext/nnstreamer/tensor_decoder/tensordec-boundingbox.h"
+
 #define OV_DESC_SIZE (7U)
 #define OV_DETECTION_MAX (200U)
 #define OV_TENSOR_ELEMENTS (OV_DESC_SIZE * OV_DETECTION_MAX)
@@ -1159,6 +1161,114 @@ writeSsdLabels (void)
     removeTempFile (&name);
 
   return name;
+}
+
+/**
+ * @brief Decode two SSD boxes with equal size and the higher score on the right.
+ */
+static gboolean
+decodeSsdPair (const gchar *size, float left, float right, uint32_t *frame)
+{
+  const GstTensorDecoderDef *decoder = nnstreamer_decoder_find ("bounding_boxes");
+  gchar *labels = writeSsdLabels ();
+  gchar *priors = writeBoxPriors (SSD_DETECTIONS, "0.5");
+  SsdTensors t (0);
+  void *pdata = NULL;
+  gboolean ret;
+
+  t.boxes[1] = left;
+  t.boxes[5] = right;
+  t.detections[SSD_LABELS + 1] = 6.0f;
+
+  ret = priors != NULL && initSsdDecoder (decoder, &pdata, labels)
+        && decoder->setOption (&pdata, 4, size) && decoder->setOption (&pdata, 2, priors)
+        && acceptsConfig (decoder, &pdata, &t.config)
+        && decodeFrame (decoder, &pdata, &t.config, t.input, frame);
+
+  if (pdata != NULL)
+    decoder->exit (&pdata);
+  removeTempFile (&priors);
+  removeTempFile (&labels);
+  return ret;
+}
+
+/**
+ * @brief Adjacent 2x2 boxes share no area. Check their outside edges at mid-height.
+ */
+TEST (tensorDecoderBoundingBox, ssdAdjacentBoxes)
+{
+  uint32_t frame[BOX_OUT_PIXELS] = { 0U };
+  const uint32_t *row = frame + BOX_OUT_WIDTH * (BOX_OUT_HEIGHT / 2);
+
+  ASSERT_TRUE (decodeSsdPair ("4:4", -5.0f, 5.0f, frame));
+  EXPECT_NE (row[0], 0U);
+  EXPECT_NE (row[BOX_OUT_WIDTH - 1], 0U);
+}
+
+/**
+ * @brief Keep both boxes when their IoU is exactly the threshold (6/12).
+ */
+TEST (tensorDecoderBoundingBox, ssdBoxesAtThreshold)
+{
+  uint32_t frame[BOX_OUT_PIXELS] = { 0U };
+  const uint32_t *row = frame + BOX_OUT_WIDTH * (BOX_OUT_HEIGHT / 2);
+
+  ASSERT_TRUE (decodeSsdPair ("6:6", 0, 2.5f, frame));
+  EXPECT_NE (row[BOX_OUT_WIDTH / 6], 0U);
+  EXPECT_NE (row[BOX_OUT_WIDTH * 2 / 6], 0U);
+}
+
+/**
+ * @brief Suppress the lower score when the IoU is above the threshold (12/20).
+ */
+TEST (tensorDecoderBoundingBox, ssdBoxesAboveThreshold_n)
+{
+  uint32_t frame[BOX_OUT_PIXELS] = { 0U };
+  const uint32_t *row = frame + BOX_OUT_WIDTH * (BOX_OUT_HEIGHT / 2);
+
+  ASSERT_TRUE (decodeSsdPair ("8:8", 0, 2.5f, frame));
+  EXPECT_EQ (row[BOX_OUT_WIDTH / 4], 0U);
+  EXPECT_NE (row[BOX_OUT_WIDTH * 3 / 8], 0U);
+}
+
+/**
+ * @brief Scaling the same boxes up beyond 32-bit areas must not change NMS.
+ */
+TEST (tensorDecoderBoundingBox, ssdLargeBoxOverlap_n)
+{
+  uint32_t frame[BOX_OUT_PIXELS] = { 0U };
+  const uint32_t *row = frame + BOX_OUT_WIDTH * (BOX_OUT_HEIGHT / 2);
+
+  ASSERT_TRUE (decodeSsdPair ("131072:131072", 0, 2.5f, frame));
+  EXPECT_EQ (row[BOX_OUT_WIDTH / 4], 0U);
+  EXPECT_NE (row[BOX_OUT_WIDTH * 3 / 8], 0U);
+}
+
+/**
+ * @brief Identical boxes overlap fully even when both endpoints exceed INT_MAX.
+ */
+TEST (tensorDecoderBoundingBox, iouLargeEndpoints_n)
+{
+  detectedObject a = {};
+  a.x = a.y = G_MAXINT - 20;
+  a.width = a.height = 100;
+  detectedObject b = a;
+
+  EXPECT_FLOAT_EQ (bbox_iou (&a, &b), 1.0f);
+}
+
+/**
+ * @brief Two negative intersection lengths must not form a positive area.
+ */
+TEST (tensorDecoderBoundingBox, iouDiagonallySeparated_n)
+{
+  detectedObject a = {};
+  a.width = a.height = 2;
+  detectedObject b = a;
+  b.x = b.y = 4;
+
+  EXPECT_FLOAT_EQ (bbox_iou (&a, &b), 0.0f);
+  EXPECT_FLOAT_EQ (bbox_iou (&b, &a), 0.0f);
 }
 
 /**

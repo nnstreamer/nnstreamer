@@ -322,25 +322,6 @@ compare_detection (gconstpointer _a, gconstpointer _b)
 }
 
 /**
- * @brief Calculate the intersected surface
- */
-static gfloat
-iou (detectedObject *a, detectedObject *b)
-{
-  int x1 = MAX (a->x, b->x);
-  int y1 = MAX (a->y, b->y);
-  int x2 = MIN (a->x + a->width, b->x + b->width);
-  int y2 = MIN (a->y + a->height, b->y + b->height);
-  int w = MAX (0, (x2 - x1 + 1));
-  int h = MAX (0, (y2 - y1 + 1));
-  float inter = w * h;
-  float areaA = a->width * a->height;
-  float areaB = b->width * b->height;
-  float o = inter / (areaA + areaB - inter);
-  return (o >= 0) ? o : 0;
-}
-
-/**
  * @brief Calculate the corners using center position and angle.
  * @note The angle (obj->angle) must be radian.
  */
@@ -462,7 +443,7 @@ nms (GArray *results, gfloat threshold, bounding_box_modes mode)
           if (mode == YOLOV8_ORIENTED_BOUNDING_BOX) {
             iou_value = iou_obb (a, b);
           } else {
-            iou_value = iou (a, b);
+            iou_value = bbox_iou (a, b);
           }
           if (iou_value > threshold) {
             b->valid = FALSE;
