@@ -235,6 +235,10 @@ class tensor_filter_subplugin
    * (e.g., is-updatable set before open); answer it without the model and
    * without changing the object, which every element shares:
    * -ENOENT if not supported, another value (e.g., -EINVAL) if supported.
+   * DESTROY_NOTIFY with non-null event data may also come to the empty object
+   * when wrapped output memory outlives close; release the data without
+   * relying on per-instance state and without changing the object, or return
+   * -ENOENT to let the framework call g_free().
    * An object that has accepted SUSPEND may be deleted without RESUME, so
    * the destructor has to release a suspended model as well.
    * Return -ENOENT if the ops is not to be handled by this object

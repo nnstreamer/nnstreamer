@@ -359,6 +359,7 @@ gst_tensor_filter_destroy_notify (void *data)
   g_ptr_array_free (array, TRUE);
 
   gst_tensor_filter_destroy_notify_util (&self->priv, tensor_data);
+  gst_object_unref (self);
 }
 
 /**
@@ -371,7 +372,7 @@ gst_tensor_filter_get_wrapped_mem (GstTensorFilter * self, gpointer data,
 {
   GPtrArray *data_array = g_ptr_array_new ();
 
-  g_ptr_array_add (data_array, (gpointer) self);
+  g_ptr_array_add (data_array, (gpointer) gst_object_ref (self));
   g_ptr_array_add (data_array, (gpointer) data);
 
   return gst_memory_new_wrapped (0, data, size, 0, size, (gpointer) data_array,
