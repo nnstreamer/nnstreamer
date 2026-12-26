@@ -96,8 +96,10 @@ gstTest "--gst-plugin-path=${PATH_TO_PLUGIN} filesrc location=\"test_00.dat\" bl
 python3 checkResult.py dimchg testcase08.direct.log testcase08.dimchg13.log 8:4:2:4:4 float32 1 3
 testResult $? 8 "Golden test comparison" 0 1
 
-# FROM_DIM > TO_DIM is not implemented: the stream must fail (9_n)
-gstTest "--gst-plugin-path=${PATH_TO_PLUGIN} filesrc location=\"test_01.dat\" blocksize=-1 ! application/octet-stream ! tensor_converter input-dim=3:10:10:4:5:6 input-type=int8 ! tensor_transform mode=dimchg option=2:1 ! filesink location=\"testcase09.dimchg21.log\" sync=true" 9_n 0 1 $PERFORMANCE
+# Move an outer dimension inward across several dimensions, keeping dim 0 intact.
+gstTest "--gst-plugin-path=${PATH_TO_PLUGIN} filesrc location=\"test_01.dat\" blocksize=-1 ! application/octet-stream ! tensor_converter input-dim=3:10:10:4:5:6 input-type=int8 ! tee name=t ! queue ! tensor_transform mode=dimchg option=4:1 ! filesink location=\"testcase09.dimchg41.log\" sync=true t. ! queue ! filesink location=\"testcase09.direct.log\" sync=true" 9 0 0 $PERFORMANCE
+python3 checkResult.py dimchg testcase09.direct.log testcase09.dimchg41.log 3:10:10:4:5:6 int8 4 1
+testResult $? 9 "Golden test comparison" 0 1
 
 # TO_DIM must be a dimension of the incoming tensor: rank-6 input has none at 6 (10_n)
 gstTest "--gst-plugin-path=${PATH_TO_PLUGIN} filesrc location=\"test_01.dat\" blocksize=-1 ! application/octet-stream ! tensor_converter input-dim=3:10:10:4:5:6 input-type=int8 ! tensor_transform mode=dimchg option=1:6 ! filesink location=\"testcase10.dimchg16.log\" sync=true" 10_n 0 1 $PERFORMANCE
@@ -114,6 +116,23 @@ testResult $? 12 "Golden test comparison (float32)" 0 1
 # Two empty outputs cannot demonstrate that a transform produced data (13_n).
 python3 checkResult.py dimchg0:b /dev/null /dev/null 8 1024 4
 testResult $? 13_n "Reject empty tensor streams" 0 0
+
+# Move a float32 dimension to the innermost position in each batch.
+gstTest "--gst-plugin-path=${PATH_TO_PLUGIN} filesrc location=\"test_00.dat\" blocksize=-1 ! application/octet-stream ! tensor_converter input-dim=8:4:2:4:4 input-type=float32 ! tee name=t ! queue ! tensor_transform mode=dimchg option=3:0 ! filesink location=\"testcase14.dimchg30.log\" sync=true t. ! queue ! filesink location=\"testcase14.direct.log\" sync=true" 14 0 0 $PERFORMANCE
+python3 checkResult.py dimchg testcase14.direct.log testcase14.dimchg30.log 8:4:2:4:4 float32 3 0
+testResult $? 14 "Golden test comparison" 0 1
+
+# Moving two absent axes leaves the caps unchanged but must not emit data.
+gstTest "--gst-plugin-path=${PATH_TO_PLUGIN} filesrc location=\"test_01.dat\" blocksize=-1 ! application/octet-stream ! tensor_converter input-dim=3:10:10:4:5:6 input-type=int8 ! tensor_transform mode=dimchg option=7:6 ! filesink location=\"testcase15.dimchg76.log\" sync=true" 15_n 0 1 $PERFORMANCE
+
+# A rank-6 tensor has no source axis 6.
+gstTest "--gst-plugin-path=${PATH_TO_PLUGIN} filesrc location=\"test_01.dat\" blocksize=-1 ! application/octet-stream ! tensor_converter input-dim=3:10:10:4:5:6 input-type=int8 ! tensor_transform mode=dimchg option=6:0 ! filesink location=\"testcase16.log\" sync=true" 16_n 0 1 $PERFORMANCE
+
+# The source index must fit the supported rank limit.
+gstTest "--gst-plugin-path=${PATH_TO_PLUGIN} filesrc location=\"test_01.dat\" blocksize=-1 ! application/octet-stream ! tensor_converter input-dim=3:10:10:4:5:6 input-type=int8 ! tensor_transform mode=dimchg option=16:0 ! filesink location=\"testcase17.log\" sync=true" 17_n 0 1 $PERFORMANCE
+
+# Moving axis 4 to 1 cannot keep the original shape.
+gstTest "--gst-plugin-path=${PATH_TO_PLUGIN} filesrc location=\"test_01.dat\" blocksize=-1 ! application/octet-stream ! tensor_converter input-dim=3:10:10:4:5:6 input-type=int8 ! tensor_transform mode=dimchg option=4:1 ! \"other/tensor,dimension=(string)3:10:10:4:5:6\" ! filesink location=\"testcase18.log\" sync=true" 18_n 0 1 $PERFORMANCE
 
 rm *.log *.bmp *.png *.golden *.raw *.dat
 

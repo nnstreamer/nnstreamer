@@ -5131,6 +5131,42 @@ TEST (testTensorTransform, dimchgFromNonZeroDim)
 }
 
 /**
+ * @brief Move the channel axis to the innermost position in each batch.
+ */
+TEST (testTensorTransform, dimchgToFirstDim)
+{
+  GstHarness *h = gst_harness_new ("tensor_transform");
+  GstTensorsConfig config;
+  GstBuffer *out;
+  const guint8 expected[] = { 1, 7, 2, 8, 3, 9, 4, 10, 5, 11, 6, 12, 13, 19, 14,
+    20, 15, 21, 16, 22, 17, 23, 18, 24 };
+  guint8 actual[sizeof (expected)] = {};
+
+  ASSERT_NE (h, nullptr);
+  g_object_set (h->element, "mode", GTT_DIMCHG, "option", "2:0", NULL);
+  gst_harness_set_src_caps_str (h,
+      "other/tensor,dimension=(string)2:3:2:2,type=(string)uint8,framerate=0/1");
+
+  EXPECT_EQ (gst_harness_push (h, _new_uint8_sequence (h, sizeof (expected))), GST_FLOW_OK);
+  out = gst_harness_try_pull (h);
+  EXPECT_NE (out, nullptr);
+  if (out) {
+    EXPECT_EQ (gst_buffer_get_size (out), sizeof (expected));
+    EXPECT_EQ (gst_buffer_extract (out, 0, actual, sizeof (actual)), sizeof (actual));
+    EXPECT_EQ (memcmp (actual, expected, sizeof (expected)), 0);
+    gst_buffer_unref (out);
+  }
+
+  EXPECT_TRUE (_get_harness_sink_config (h, &config));
+  EXPECT_EQ (config.info.info[0].dimension[0], 2U);
+  EXPECT_EQ (config.info.info[0].dimension[1], 2U);
+  EXPECT_EQ (config.info.info[0].dimension[2], 3U);
+  EXPECT_EQ (config.info.info[0].dimension[3], 2U);
+  gst_tensors_config_free (&config);
+  gst_harness_teardown (h);
+}
+
+/**
  * @brief Test for tensor_transform dimchg of a flexible tensor
  */
 TEST (testTensorTransform, dimchgFlexible)
@@ -5194,6 +5230,27 @@ TEST (testTensorTransform, dimchgFlexibleShortRank_n)
   EXPECT_EQ (gst_harness_push (h, buf), GST_FLOW_ERROR);
   EXPECT_EQ (gst_harness_buffers_received (h), 0U);
 
+  gst_harness_teardown (h);
+}
+
+/**
+ * @brief Reject the whole flexible buffer if a later tensor lacks the source axis.
+ */
+TEST (testTensorTransform, dimchgMissingSourceAxis_n)
+{
+  GstHarness *h = gst_harness_new ("tensor_transform");
+  GstBuffer *buf;
+
+  ASSERT_NE (h, nullptr);
+  g_object_set (h->element, "mode", GTT_DIMCHG, "option", "2:0", NULL);
+  gst_harness_set_src_caps_str (h, "other/tensors,format=flexible,framerate=0/1");
+
+  buf = gst_buffer_new ();
+  gst_buffer_append_memory (buf, _new_flex_memory ("4:3:2", TRUE, 0U));
+  gst_buffer_append_memory (buf, _new_flex_memory ("4:3", TRUE, 0U));
+
+  EXPECT_EQ (gst_harness_push (h, buf), GST_FLOW_ERROR);
+  EXPECT_EQ (gst_harness_buffers_received (h), 0U);
   gst_harness_teardown (h);
 }
 
