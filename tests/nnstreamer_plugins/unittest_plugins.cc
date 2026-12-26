@@ -1218,6 +1218,34 @@ TEST (testTensorTransform, standUnsignedChannels)
       "dc-average:float32,per-channel:true", data, expected);
 }
 
+#ifdef FLOAT16_SUPPORT
+/**
+ * @brief Preserve half-unit differences at the top of the uint64 range.
+ */
+TEST (testTensorTransform, standUnsignedFloat16)
+{
+  const guint64 data[] = { G_MAXUINT64 - 1, G_MAXUINT64 };
+  const guint16 expected[] = { 0xb800, 0x3800 }; /* float16: -0.5, 0.5 */
+  check_dc_average ("other/tensor,type=uint64,dimension=(string)2,framerate=0/1",
+      "dc-average:float16", data, expected);
+}
+#else
+/**
+ * @brief Reject unsupported half precision before centering uint64 samples.
+ */
+TEST (testTensorTransform, standUnsignedFloat16Unsupported_n)
+{
+  GstHarness *h = gst_harness_new ("tensor_transform");
+  ASSERT_NE (h, nullptr);
+  g_object_set (h->element, "mode", GTT_STAND, "option", "dc-average:float16", NULL);
+  gst_harness_set_src_caps_str (h, "other/tensor,type=uint64,dimension=(string)2,framerate=0/1");
+  EXPECT_EQ (gst_harness_push (h, gst_harness_create_buffer (h, 2 * sizeof (guint64))),
+      GST_FLOW_NOT_NEGOTIATED);
+  EXPECT_EQ (gst_harness_buffers_received (h), 0U);
+  gst_harness_teardown (h);
+}
+#endif
+
 /**
  * @brief The exact mean is -1/3 even though the endpoints round to opposites.
  */
