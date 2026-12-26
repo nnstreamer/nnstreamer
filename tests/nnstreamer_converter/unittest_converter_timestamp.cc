@@ -14,6 +14,8 @@
 #include <gst/check/gstharness.h>
 #include <gst/check/gsttestclock.h>
 #include <gst/gst.h>
+#include <tensor_common.h>
+#include <tensor_meta.h>
 #include <unittest_util.h>
 
 #define FRAME_SIZE (8U)
@@ -1099,6 +1101,129 @@ TEST (tensorConverterTimestampPipeline, octetWithoutDimension_n)
                                   " ! tensor_converter ! fakesink sync=true"),
       GST_MESSAGE_ERROR);
 }
+
+/**
+ * @brief A fractional video rate times the frame size can exceed G_MAXINT.
+ */
+TEST (tensorConverterTimestamp, aggregateFractionalVideoRate)
+{
+  GstHarness *h = harness_new_full (
+      "video/x-raw,format=RGB,width=1920,height=1080,framerate=60000/1001", TRUE, 2);
+  const GstClockTime duration = gst_util_uint64_scale (GST_SECOND, 1001, 60000);
+
+  for (guint i = 0; i < 2; i++) {
+    GstBuffer *in = gst_harness_create_buffer (h, 1920 * 1080 * 3);
+    GST_BUFFER_PTS (in) = GST_BUFFER_DTS (in) = i * duration;
+    GST_BUFFER_DURATION (in) = duration;
+    ASSERT_EQ (gst_harness_push (h, in), GST_FLOW_OK);
+  }
+
+  GstBuffer *out = gst_harness_try_pull (h);
+  ASSERT_NE (out, nullptr);
+  EXPECT_EQ (GST_BUFFER_PTS (out), 0U);
+  EXPECT_EQ (GST_BUFFER_DTS (out), 0U);
+  EXPECT_EQ (GST_BUFFER_DURATION (out), 2 * duration);
+  gst_buffer_unref (out);
+  gst_harness_teardown (h);
+}
+
+#ifndef NO_AUDIO
+/**
+ * @brief Push consecutive mono samples with one millisecond per frame.
+ */
+static void
+push_audio (GstHarness *h, guint first, guint count, gint64 client = 0)
+{
+  GstBuffer *buf = gst_harness_create_buffer (h, count);
+  for (guint i = 0; i < count; i++) {
+    guint8 value = first + i;
+    gst_buffer_fill (buf, i, &value, 1);
+  }
+  GST_BUFFER_PTS (buf) = MSEC (first + 10);
+  GST_BUFFER_DTS (buf) = MSEC (first);
+  GST_BUFFER_DURATION (buf) = MSEC (count);
+  if (client)
+    gst_buffer_add_meta_query (buf)->client_id = client;
+  EXPECT_EQ (gst_harness_push (h, buf), GST_FLOW_OK);
+}
+
+/**
+ * @brief Check both samples and the time of the first one.
+ */
+static void
+check_audio_pair (GstHarness *h, guint first)
+{
+  GstBuffer *buf = gst_harness_try_pull (h);
+  guint8 data[2] = {};
+
+  ASSERT_NE (buf, nullptr);
+  EXPECT_EQ (gst_buffer_get_size (buf), sizeof (data));
+  EXPECT_EQ (gst_buffer_extract (buf, 0, data, sizeof (data)), sizeof (data));
+  EXPECT_EQ (data[0], first);
+  EXPECT_EQ (data[1], first + 1);
+  EXPECT_EQ (GST_BUFFER_PTS (buf), MSEC (first + 10));
+  EXPECT_EQ (GST_BUFFER_DTS (buf), MSEC (first));
+  EXPECT_EQ (GST_BUFFER_DURATION (buf), MSEC (2));
+  gst_buffer_unref (buf);
+}
+
+/**
+ * @brief A full input must not bypass a frame waiting in the adapter.
+ */
+TEST (tensorConverterTimestamp, noAudioReordering_n)
+{
+  GstHarness *h = harness_new_full (
+      "audio/x-raw,format=U8,rate=1000,channels=1,layout=interleaved", TRUE, 2);
+
+  push_audio (h, 1, 1);
+  EXPECT_EQ (gst_harness_buffers_in_queue (h), 0U);
+  push_audio (h, 2, 2);
+  check_audio_pair (h, 1);
+  push_audio (h, 4, 1);
+  check_audio_pair (h, 3);
+  EXPECT_EQ (gst_harness_buffers_in_queue (h), 0U);
+  gst_harness_teardown (h);
+}
+
+/**
+ * @brief Only the client with pending samples needs to join its next input.
+ */
+TEST (tensorConverterTimestamp, noAudioCrossClientReordering_n)
+{
+  GstHarness *h = harness_new_full (
+      "audio/x-raw,format=U8,rate=1000,channels=1,layout=interleaved", TRUE, 2);
+
+  push_audio (h, 1, 3, 7);
+  check_audio_pair (h, 1);
+  push_audio (h, 11, 2, 8);
+  check_audio_pair (h, 11);
+  push_audio (h, 4, 2, 7);
+  check_audio_pair (h, 3);
+  push_audio (h, 6, 1, 7);
+  check_audio_pair (h, 5);
+  EXPECT_EQ (gst_harness_buffers_in_queue (h), 0U);
+  gst_harness_teardown (h);
+}
+
+/**
+ * @brief A new client with a complete pair must not evict a partial pair.
+ */
+TEST (tensorConverterTimestamp, noAudioEviction_n)
+{
+  GstHarness *h = harness_new_full (
+      "audio/x-raw,format=U8,rate=1000,channels=1,layout=interleaved", TRUE, 2);
+
+  /* The table reserves one slot for the default client. */
+  for (guint i = 1; i < NNS_TENSOR_AGGREGATION_MAX; i++)
+    push_audio (h, 1, 1, i);
+  push_audio (h, 11, 2, NNS_TENSOR_AGGREGATION_MAX);
+  check_audio_pair (h, 11);
+  push_audio (h, 2, 1, 1);
+  check_audio_pair (h, 1);
+  EXPECT_EQ (gst_harness_buffers_in_queue (h), 0U);
+  gst_harness_teardown (h);
+}
+#endif
 
 /**
  * @brief Main GTest

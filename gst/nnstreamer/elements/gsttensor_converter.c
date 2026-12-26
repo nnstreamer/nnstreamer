@@ -718,10 +718,11 @@ gst_tensor_converter_sink_query (GstPad * pad, GstObject * parent,
 }
 
 /**
- * @brief Internal function to get adapter.
+ * @brief Get the client adapter, optionally creating it for chunking.
  */
 static GstAdapter *
-gst_tensor_converter_get_adapter (GstTensorConverter * self, GstBuffer * buf)
+gst_tensor_converter_get_adapter (GstTensorConverter * self, GstBuffer * buf,
+    gboolean create)
 {
   GstMetaQuery *meta;
   gint64 key = 0;
@@ -729,6 +730,10 @@ gst_tensor_converter_get_adapter (GstTensorConverter * self, GstBuffer * buf)
   meta = gst_buffer_get_meta_query (buf);
   if (meta)
     key = meta->client_id;
+
+  /* A complete input for a new client must not evict another client's data. */
+  if (!create && !g_hash_table_contains (self->adapter_table, &key))
+    return NULL;
 
   return gst_tensor_aggregation_get_adapter (self->adapter_table, key);
 }
@@ -1017,7 +1022,14 @@ _gst_tensor_converter_chain_chunk (GstTensorConverter * self,
   gboolean have_framerate;
 
   config = &self->tensors_config;
-  adapter = gst_tensor_converter_get_adapter (self, inbuf);
+  adapter = gst_tensor_converter_get_adapter (self, inbuf,
+      frames_in != frames_out);
+
+  /* A full input can still follow a partial window for this client. */
+  if (frames_in == frames_out &&
+      (!adapter || gst_adapter_available (adapter) == 0))
+    return _gst_tensor_converter_chain_push (self, inbuf);
+
   g_assert (adapter != NULL);
 
   have_framerate = (config->rate_n > 0 && config->rate_d > 0);
@@ -1040,21 +1052,18 @@ _gst_tensor_converter_chain_chunk (GstTensorConverter * self,
     dts = gst_adapter_prev_dts (adapter, &dts_dist);
 
     /**
-     * Update timestamp.
-     * If frames-in is larger then frames-out, the same timestamp (pts and dts) would be returned.
+     * The first frame can be inside an earlier input even when the
+     * current input contributes only one frame.
      */
-    if (frames_in > 1 && have_framerate) {
-      if (GST_CLOCK_TIME_IS_VALID (pts)) {
-        pts +=
-            gst_util_uint64_scale_int (pts_dist * config->rate_d, GST_SECOND,
-            config->rate_n * frame_size);
-      }
+    if (have_framerate) {
+      /* The byte rate can exceed G_MAXINT even for 1080p RGB at 60000/1001. */
+      guint64 num = GST_SECOND * config->rate_d;
+      guint64 denom = (guint64) config->rate_n * frame_size;
 
-      if (GST_CLOCK_TIME_IS_VALID (dts)) {
-        dts +=
-            gst_util_uint64_scale_int (dts_dist * config->rate_d, GST_SECOND,
-            config->rate_n * frame_size);
-      }
+      if (GST_CLOCK_TIME_IS_VALID (pts))
+        pts += gst_util_uint64_scale (pts_dist, num, denom);
+      if (GST_CLOCK_TIME_IS_VALID (dts))
+        dts += gst_util_uint64_scale (dts_dist, num, denom);
     }
 
     outbuf = gst_adapter_take_buffer (adapter, out_size);
@@ -1437,8 +1446,8 @@ gst_tensor_converter_chain (GstPad * pad, GstObject * parent, GstBuffer * buf)
   /** configures timestamp if required (self->set_timestamp is true) */
   _gst_tensor_converter_chain_timestamp (self, inbuf, frames_in);
 
-  if (frames_in == frames_out) {
-    /** do nothing, push the incoming buffer */
+  if (frames_in == 1 && frames_out == 1) {
+    /** A single-frame output never retains a partial frame. */
     return _gst_tensor_converter_chain_push (self, inbuf);
   }
 
