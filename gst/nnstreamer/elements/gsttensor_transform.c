@@ -1795,6 +1795,68 @@ gst_tensor_transform_transpose (GstTensorTransform * filter,
 }
 
 /**
+ * @brief Map signed samples into unsigned order by adding a common offset.
+ */
+static inline guint64
+stand_sample_64 (const guint8 *input, gsize index, guint64 sign_bit)
+{
+  guint64 value;
+
+  memcpy (&value, input + index * sizeof (value), sizeof (value));
+  return value ^ sign_bit;
+}
+
+/**
+ * @brief Remove the mean before rounding 64-bit samples to floating point.
+ * @note The mean is quotient + remainder / count. Accumulate the two parts
+ * separately so neither the sum nor a signed difference needs a wider type.
+ */
+static GstFlowReturn
+stand_center_64 (const guint8 *input, guint8 *output, tensor_type in_type,
+    tensor_type out_type, gsize num, gsize channels)
+{
+  const guint64 sign_bit =
+      in_type == _NNS_INT64 ? G_GUINT64_CONSTANT (1) << 63 : 0;
+  const gsize stride = gst_tensor_get_element_size (out_type);
+  gsize ch, i, count;
+
+  g_return_val_if_fail (channels > 0 && num >= channels, GST_FLOW_ERROR);
+  count = num / channels;
+  for (ch = 0; ch < channels; ch++) {
+    guint64 quotient = 0, remainder = 0;
+
+    for (i = ch; i < num; i += channels) {
+      guint64 value = stand_sample_64 (input, i, sign_bit);
+
+      quotient += value / count;
+      remainder += value % count;
+      if (remainder >= count) {
+        quotient++;
+        remainder -= count;
+      }
+    }
+
+    for (i = ch; i < num; i += channels) {
+      guint64 value = stand_sample_64 (input, i, sign_bit);
+      gdouble centered;
+
+      /** Avoid cancellation for a small positive difference. */
+      if (value > quotient && value - quotient == 1)
+        centered = (gdouble) (count - remainder) / count;
+      else if (value >= quotient)
+        centered = (gdouble) (value - quotient) - (gdouble) remainder / count;
+      else
+        centered = -(gdouble) (quotient - value) - (gdouble) remainder / count;
+
+      if (!gst_tensor_data_raw_typecast (&centered, _NNS_FLOAT64,
+              output + i * stride, out_type))
+        return GST_FLOW_ERROR;
+    }
+  }
+  return GST_FLOW_OK;
+}
+
+/**
  * @brief subrouting for tensor-transform, "stand" case.
  *        : pixel = abs((pixel - average(tensor))/(std(tensor) + val))
  * @param[in/out] filter "this" pointer
@@ -1820,6 +1882,13 @@ gst_tensor_transform_stand (GstTensorTransform * filter,
 
   data_size = gst_tensor_info_get_size (in_info);
   ch_size = in_info->dimension[0];
+
+  if (filter->data_stand.mode == STAND_DC_AVERAGE &&
+      (in_info->type == _NNS_INT64 || in_info->type == _NNS_UINT64) &&
+      (out_info->type == _NNS_FLOAT32 || out_info->type == _NNS_FLOAT64 ||
+          out_info->type == _NNS_FLOAT16))
+    return stand_center_64 (inptr, outptr, in_info->type, out_info->type, num,
+        filter->data_stand.per_channel ? ch_size : 1);
 
   /* calc average and std */
   average = std = NULL;
