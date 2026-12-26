@@ -2558,7 +2558,7 @@ gst_tensor_transform_convert_dimension (GstTensorTransform * filter,
 }
 
 /**
- * @brief Also advertise inputs whose trailing unit axes padding supplied.
+ * @brief Also advertise inputs with implicit trailing unit axes.
  * @note The caller has already serialized the full shape and frees config
  *       after this call. Only shorten the temporary reverse-query result.
  */
@@ -2579,10 +2579,11 @@ gst_tensor_transform_short_padding_caps (GstTensorTransform *filter,
     guint rank = gst_tensor_dimension_get_rank (info->dimension);
 
     ranks[i] = rank;
-    if (rank <= padded && gst_tensor_transform_is_applied (filter, i)) {
-      while (rank > 1 && info->dimension[rank - 1] == 1)
-        rank--;
-    }
+    /* The caps serializer also fills trailing axes with ones up to rank 4
+     * for backward compatibility, even when padding needs fewer axes. */
+    if ((rank <= padded || rank == 4) &&
+        gst_tensor_transform_is_applied (filter, i))
+      rank = gst_tensor_dimension_get_min_rank (info->dimension);
     choices[i] = ranks[i] - rank + 1;
     combinations *= choices[i];
 

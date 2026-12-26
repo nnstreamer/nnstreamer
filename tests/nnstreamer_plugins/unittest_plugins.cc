@@ -2507,24 +2507,51 @@ TEST (testTensorTransform, paddingReverseApply)
 }
 
 /**
- * @brief Keep both spellings of an axis introduced by front padding.
+ * @brief Accept shorter inputs for both native and rank-4 output caps.
  */
 TEST (testTensorTransform, paddingReverseRank2)
+{
+  for (const gchar *output : { "4:3:2", "4:3:2:1" }) {
+    GstHarness *h = gst_harness_new ("tensor_transform");
+    ASSERT_NE (h, nullptr);
+    g_object_set (h->element, "mode", GTT_PADDING, "option", "front:1", NULL);
+    gst_harness_set_sink_caps (h,
+        gst_caps_new_simple ("other/tensor", "type", G_TYPE_STRING, "uint8", "dimension",
+            G_TYPE_STRING, output, "framerate", GST_TYPE_FRACTION, 0, 1, NULL));
+
+    GstCaps *caps = gst_pad_peer_query_caps (h->srcpad, NULL);
+    ASSERT_NE (caps, nullptr);
+    for (const gchar *shape : { "4:3", "4:3:1", "4:3:1:1" }) {
+      GstCaps *input = gst_caps_new_simple (
+          "other/tensor", "dimension", G_TYPE_STRING, shape, NULL);
+      EXPECT_TRUE (gst_caps_can_intersect (caps, input)) << shape << " -> " << output;
+      gst_caps_unref (input);
+    }
+    gst_caps_unref (caps);
+    gst_harness_teardown (h);
+  }
+}
+
+/**
+ * @brief A non-unit batch axis must survive reverse padding.
+ */
+TEST (testTensorTransform, paddingReverseNonUnitBatch_n)
 {
   GstHarness *h = gst_harness_new ("tensor_transform");
   ASSERT_NE (h, nullptr);
   g_object_set (h->element, "mode", GTT_PADDING, "option", "front:1", NULL);
   gst_harness_set_sink_caps_str (
-      h, "other/tensor,type=uint8,dimension=(string)4:3:2,framerate=0/1");
+      h, "other/tensor,type=uint8,dimension=(string)4:3:2:2,framerate=0/1");
 
   GstCaps *caps = gst_pad_peer_query_caps (h->srcpad, NULL);
   ASSERT_NE (caps, nullptr);
-  for (const gchar *shape : { "4:3", "4:3:1", "4:3:1:1" }) {
-    GstCaps *input = gst_caps_new_simple (
-        "other/tensor", "dimension", G_TYPE_STRING, shape, NULL);
-    EXPECT_TRUE (gst_caps_can_intersect (caps, input)) << shape;
-    gst_caps_unref (input);
-  }
+  GstCaps *valid = gst_caps_from_string ("other/tensor,dimension=(string)4:3:1:2");
+  GstCaps *invalid = gst_caps_from_string (
+      "other/tensor,dimension=(string)4:3;other/tensor,dimension=(string)4:3:1");
+  EXPECT_TRUE (gst_caps_can_intersect (caps, valid));
+  EXPECT_FALSE (gst_caps_can_intersect (caps, invalid));
+  gst_caps_unref (valid);
+  gst_caps_unref (invalid);
   gst_caps_unref (caps);
   gst_harness_teardown (h);
 }
