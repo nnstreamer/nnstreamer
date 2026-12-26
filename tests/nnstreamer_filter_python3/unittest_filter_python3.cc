@@ -386,6 +386,33 @@ class nnstreamerFilterPython3Output : public ::testing::Test
   }
 
   /**
+   * @brief Use two uint16 values per output for byte-order tests.
+   */
+  int openSwappedCase (const gchar *mode)
+  {
+    for (guint i = 0; i < 2; i++) {
+      prop.output_meta.info[i].type = _NNS_UINT16;
+      gst_tensor_parse_dimension ("2", prop.output_meta.info[i].dimension);
+    }
+    return openCase (mode);
+  }
+
+  /**
+   * @brief Check native values from both contiguous and reversed arrays.
+   */
+  void expectSwappedOutput ()
+  {
+    const guint16 first[2] = { 0x0102, 0x0304 };
+    const guint16 second[2] = { 0x0708, 0x0506 };
+
+    ASSERT_EQ (sp->invoke (sp, &prop, data, &input, output), 0);
+    expectOutput (0, (const guint8 *) first);
+    expectOutput (1, (const guint8 *) second);
+    release (output[0].data);
+    release (output[1].data);
+  }
+
+  /**
    * @brief Give an output tensor back to the script, as tensor_filter does.
    */
   void release (void *out)
@@ -483,6 +510,26 @@ TEST_F (nnstreamerFilterPython3Output, nonContiguous)
   expectOutput (1, second);
   release (output[0].data);
   release (output[1].data);
+}
+
+/**
+ * @brief Non-native arrays have to preserve their values in tensor memory.
+ */
+TEST_F (nnstreamerFilterPython3Output, swapped)
+{
+  ASSERT_EQ (openSwappedCase ("swapped"), 0);
+  expectSwappedOutput ();
+}
+
+/**
+ * @brief Byte-order conversion must not accept a different element type.
+ */
+TEST_F (nnstreamerFilterPython3Output, swappedWrongType_n)
+{
+  ASSERT_EQ (openSwappedCase ("swapped_wrong_type"), 0);
+  EXPECT_NE (sp->invoke (sp, &prop, data, &input, output), 0);
+  expectNoOutput ();
+  expectSwappedOutput ();
 }
 
 /**
