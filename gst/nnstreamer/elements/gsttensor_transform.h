@@ -117,7 +117,8 @@ typedef struct
 {
   tensor_transform_operator op;
   int applying_ch;
-  tensor_data_s value;
+  tensor_data_s value; /**< Original operand or typecast target */
+  tensor_data_s operand; /**< Operand converted for the current tensor */
 } tensor_transform_operator_s;
 
 /**

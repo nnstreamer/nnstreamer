@@ -6315,6 +6315,85 @@ TEST (testTensorTransform, arithmeticPerChannelIndexOverflow_n)
 }
 
 /**
+ * @brief A uint8 tensor must not truncate the operands for the next float tensor.
+ */
+static void
+_check_mixed_operands (const gchar *option, gboolean acceleration, const float *expected)
+{
+  GstHarness *h = gst_harness_new ("tensor_transform");
+  GstTensorsConfig config;
+  const float floats[] = { 2, 4, 6, 8 };
+  const guint8 bytes[] = { 2, 4, 6, 8 };
+
+  ASSERT_NE (h, nullptr);
+  g_object_set (h->element, "mode", GTT_ARITHMETIC, "option", option,
+      "acceleration", acceleration, NULL);
+
+  gst_tensors_config_init (&config);
+  config.info.num_tensors = 2;
+  config.rate_n = 0;
+  config.rate_d = 1;
+  for (guint i = 0; i < 2; ++i) {
+    GstTensorInfo *info = gst_tensors_info_get_nth_info (&config.info, i);
+    info->type = i == 0 ? _NNS_FLOAT32 : _NNS_UINT8;
+    gst_tensor_parse_dimension ("2:2", info->dimension);
+  }
+  gst_harness_set_src_caps (h, gst_tensors_caps_from_config (&config));
+  gst_tensors_config_free (&config);
+
+  /* The integer tensor in the first buffer precedes the next float tensor. */
+  for (guint frame = 0; frame < 2; ++frame) {
+    GstBuffer *a = gst_buffer_new_allocate (NULL, sizeof (floats), NULL);
+    GstBuffer *b = gst_buffer_new_allocate (NULL, sizeof (bytes), NULL);
+    float result[4] = {};
+    guint8 integers[4] = {};
+
+    gst_buffer_fill (a, 0, floats, sizeof (floats));
+    gst_buffer_fill (b, 0, bytes, sizeof (bytes));
+    ASSERT_EQ (gst_harness_push (h, gst_buffer_append (a, b)), GST_FLOW_OK);
+    GstBuffer *out = gst_harness_try_pull (h);
+    ASSERT_NE (out, nullptr);
+    EXPECT_EQ (gst_buffer_extract (out, 0, result, sizeof (result)), sizeof (result));
+    EXPECT_EQ (gst_buffer_extract (out, sizeof (result), integers, sizeof (integers)),
+        sizeof (integers));
+    for (guint i = 0; i < 4; ++i) {
+      EXPECT_FLOAT_EQ (result[i], expected[i]);
+      EXPECT_EQ (integers[i], bytes[i]);
+    }
+    gst_buffer_unref (out);
+  }
+  gst_harness_teardown (h);
+}
+
+/**
+ * @brief Preserve fractional arithmetic operands across mixed tensor buffers.
+ */
+TEST (testTensorTransform, arithmeticMixedOperands)
+{
+  const float expected[] = { 3.75, 6.75, 9.75, 12.75 };
+  const gchar *option = "add:0.5,mul:1.5";
+
+  _check_mixed_operands (option, FALSE, expected);
+#ifdef HAVE_ORC
+  _check_mixed_operands (option, TRUE, expected);
+#endif
+}
+
+/**
+ * @brief Check both global and channel-specific operands in per-channel mode.
+ */
+TEST (testTensorTransform, perChannelMixedOperands)
+{
+  const float expected[] = { 2.5, 6.75, 6.5, 12.75 };
+  const gchar *option = "per-channel:true@0,add:0.5,mul:1.5@1";
+
+  _check_mixed_operands (option, FALSE, expected);
+#ifdef HAVE_ORC
+  _check_mixed_operands (option, TRUE, expected);
+#endif
+}
+
+/**
  * @brief Test for tensor_transform arithmetic (changing option string dynamically)
  */
 TEST (testTensorTransform, arithmeticChangeOptionString)
