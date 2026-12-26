@@ -321,9 +321,9 @@ gst_tensor_time_sync_flush (GstCollectPads * collect)
 }
 
 /**
- * @brief Internal function to update buffer in pad data based on the sync mode.
+ * @brief Select a buffer once all pads have caught up.
  */
-static gboolean
+static void
 _gst_tensor_time_sync_buffer_update (GstCollectPads * collect,
     GstCollectData * data, GstClockTime current, GstClockTime base,
     tensor_time_sync_data * sync)
@@ -335,14 +335,6 @@ _gst_tensor_time_sync_buffer_update (GstCollectPads * collect,
 
   buf = gst_collect_pads_peek (collect, data);
   if (buf != NULL) {
-    if (GST_BUFFER_PTS (buf) < current) {
-      gst_buffer_unref (buf);
-      if (pad->buffer != NULL)
-        gst_buffer_unref (pad->buffer);
-      pad->buffer = gst_collect_pads_pop (collect, data);
-      return FALSE;
-    }
-
     if ((sync->mode == SYNC_SLOWEST && pad->buffer != NULL &&
             (ABS (GST_CLOCK_DIFF (current, GST_BUFFER_PTS (pad->buffer))) <
                 ABS (GST_CLOCK_DIFF (current, GST_BUFFER_PTS (buf))))) ||
@@ -359,8 +351,6 @@ _gst_tensor_time_sync_buffer_update (GstCollectPads * collect,
 
     gst_buffer_unref (buf);
   }
-
-  return TRUE;
 }
 
 /**
@@ -427,6 +417,24 @@ gst_tensor_time_sync_buffer_from_collectpad (GstCollectPads * collect,
   g_return_val_if_fail (sync != NULL, GST_FLOW_ERROR);
   g_return_val_if_fail (tensors_buf != NULL, GST_FLOW_ERROR);
   g_return_val_if_fail (configs != NULL, GST_FLOW_ERROR);
+
+  /**
+   * Advance a lagging pad before popping any ready buffer. A retry must
+   * see the same candidates, even at repeated timestamps, and the same
+   * gap between base buffers. The collect callback holds the stream lock.
+   */
+  if (sync->mode == SYNC_SLOWEST || sync->mode == SYNC_BASEPAD) {
+    for (walk = collect->data; walk != NULL; walk = walk->next) {
+      data = walk->data;
+      if (data->buffer && GST_BUFFER_PTS (data->buffer) < current_time) {
+        pad = (GstTensorCollectPadData *) data;
+        if (pad->buffer != NULL)
+          gst_buffer_unref (pad->buffer);
+        pad->buffer = gst_collect_pads_pop (collect, data);
+        return GST_FLOW_CUSTOM_SUCCESS;
+      }
+    }
+  }
 
   walk = collect->data;
   counting = empty_pad = 0;
@@ -497,9 +505,8 @@ gst_tensor_time_sync_buffer_from_collectpad (GstCollectPads * collect,
       case SYNC_SLOWEST:
         /* fall-through */
       case SYNC_BASEPAD:
-        if (!_gst_tensor_time_sync_buffer_update (collect, data,
-                current_time, base_time, sync))
-          goto error;
+        _gst_tensor_time_sync_buffer_update (collect, data, current_time,
+            base_time, sync);
         buf = gst_buffer_ref (pad->buffer);
         is_empty = (buf == NULL);
         break;
