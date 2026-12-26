@@ -14,6 +14,7 @@
 #include <nnstreamer_util.h>
 #include <string.h>
 #include <tensor_common.h>
+#include <tensor_meta.h>
 
 /** @brief Number of int32 elements in a 3:4:2:2 tensor */
 #define AGGR_NUM_ELEMENTS (48U)
@@ -985,6 +986,126 @@ TEST (testTensorAggregatorCaps, defaultFramesDimIndivisible_n)
   EXPECT_TRUE (_aggr_send_caps (h, "3:4:2:2"));
   EXPECT_TRUE (_aggr_pad_caps_match (h->sinkpad, "3:4:2:4"));
 
+  gst_harness_teardown (h);
+}
+
+/**
+ * @brief Set up four-frame input and output windows that advance by two frames.
+ */
+static GstHarness *
+_overlap_new ()
+{
+  GstHarness *h = gst_harness_new ("tensor_aggregator");
+  g_object_set (h->element, "frames-in", 4, "frames-out", 4, "frames-flush", 2, NULL);
+  gst_harness_set_src_caps (h, _aggr_caps_new ("4"));
+  return h;
+}
+
+/**
+ * @brief Push four consecutive frame numbers for one client.
+ */
+static void
+_overlap_push (GstHarness *h, gint start, gint64 client = 0)
+{
+  const gint data[] = { start, start + 1, start + 2, start + 3 };
+  GstBuffer *buf = gst_harness_create_buffer (h, sizeof (data));
+  gst_buffer_fill (buf, 0, data, sizeof (data));
+  if (client)
+    gst_buffer_add_meta_query (buf)->client_id = client;
+  EXPECT_EQ (gst_harness_push (h, buf), GST_FLOW_OK);
+}
+
+/**
+ * @brief Check all four frame numbers, including those from the previous input.
+ */
+static void
+_overlap_check (GstHarness *h, gint start)
+{
+  GstBuffer *out = gst_harness_try_pull (h);
+  ASSERT_NE (out, nullptr);
+  gint data[4] = {};
+  EXPECT_EQ (gst_buffer_get_size (out), sizeof (data));
+  EXPECT_EQ (gst_buffer_extract (out, 0, data, sizeof (data)), sizeof (data));
+  for (gint i = 0; i < 4; ++i)
+    EXPECT_EQ (data[i], start + i);
+  gst_buffer_unref (out);
+}
+
+/**
+ * @brief Equal input and output sizes must still produce the middle window.
+ */
+TEST (testTensorAggregatorOverlap, equalSizes)
+{
+  GstHarness *h = _overlap_new ();
+  _overlap_push (h, 1);
+  _overlap_check (h, 1);
+  _overlap_push (h, 5);
+  EXPECT_EQ (gst_harness_buffers_received (h), 3U);
+  _overlap_check (h, 3);
+  _overlap_check (h, 5);
+  gst_harness_teardown (h);
+}
+
+/**
+ * @brief A full stride must not bypass frames retained by the previous stride.
+ */
+TEST (testTensorAggregatorOverlap, noDroppedTail_n)
+{
+  GstHarness *h = _overlap_new ();
+  _overlap_push (h, 1);
+  _overlap_check (h, 1);
+  g_object_set (h->element, "frames-flush", 0, NULL);
+  _overlap_push (h, 5);
+  _overlap_check (h, 3);
+  _overlap_push (h, 9);
+  _overlap_check (h, 7);
+  EXPECT_EQ (gst_harness_buffers_received (h), 3U);
+  gst_harness_teardown (h);
+}
+
+/**
+ * @brief Interleaved clients must not share the retained half of a window.
+ */
+TEST (testTensorAggregatorOverlap, noCrossClientFrames_n)
+{
+  GstHarness *h = _overlap_new ();
+  _overlap_push (h, 1, 10);
+  _overlap_push (h, 101, 20);
+  _overlap_check (h, 1);
+  _overlap_check (h, 101);
+  _overlap_push (h, 5, 10);
+  _overlap_check (h, 3);
+  _overlap_check (h, 5);
+  _overlap_push (h, 105, 20);
+  _overlap_check (h, 103);
+  _overlap_check (h, 105);
+  EXPECT_EQ (gst_harness_buffers_received (h), 6U);
+  gst_harness_teardown (h);
+}
+
+/**
+ * @brief Frames retained before a layout change must not enter the new window.
+ */
+TEST (testTensorAggregatorOverlap, noOldLayout_n)
+{
+  GstHarness *h = _overlap_new ();
+  _overlap_push (h, 1);
+  _overlap_check (h, 1);
+
+  /* Switch from one to two int32 values per frame. */
+  gst_harness_set_src_caps (h, _aggr_caps_new ("2:4"));
+  const gint data[] = { 11, 12, 21, 22, 31, 32, 41, 42 };
+  GstBuffer *buf = gst_harness_create_buffer (h, sizeof (data));
+  gst_buffer_fill (buf, 0, data, sizeof (data));
+  EXPECT_EQ (gst_harness_push (h, buf), GST_FLOW_OK);
+  GstBuffer *out = gst_harness_try_pull (h);
+  EXPECT_NE (out, nullptr);
+  if (out) {
+    gint actual[G_N_ELEMENTS (data)] = {};
+    EXPECT_EQ (gst_buffer_extract (out, 0, actual, sizeof (actual)), sizeof (actual));
+    EXPECT_EQ (memcmp (actual, data, sizeof (data)), 0);
+    gst_buffer_unref (out);
+  }
   gst_harness_teardown (h);
 }
 
