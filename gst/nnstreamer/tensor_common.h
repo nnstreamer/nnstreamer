@@ -195,6 +195,34 @@ extern GstBuffer *
 gst_tensor_buffer_from_config (GstBuffer * in, GstTensorsConfig * config);
 
 /**
+ * @brief Send the current timeline before the first buffer on a new output.
+ * @param sinkpad Input pad of tensor_split or tensor_demux.
+ * @param srcpad Newly created source pad with its caps set.
+ * @details The outputs keep the input timestamps, but byte offsets in the
+ *          original buffer do not describe its individual tensors.
+ */
+static inline void
+gst_tensor_pad_push_initial_segment (GstPad * sinkpad, GstPad * srcpad)
+{
+  GstEvent *event = gst_pad_get_sticky_event (sinkpad, GST_EVENT_SEGMENT, 0);
+  const GstSegment *segment = NULL;
+
+  if (event)
+    gst_event_parse_segment (event, &segment);
+
+  if (!segment || segment->format != GST_FORMAT_TIME) {
+    GstSegment fallback;
+
+    if (event)
+      gst_event_unref (event);
+    gst_segment_init (&fallback, GST_FORMAT_TIME);
+    event = gst_event_new_segment (&fallback);
+  }
+
+  gst_pad_push_event (srcpad, event);
+}
+
+/**
  * @brief Get pad caps from tensors config and caps of the peer connected to the pad.
  * @param pad GstPad to get possible caps
  * @param config tensors config structure
