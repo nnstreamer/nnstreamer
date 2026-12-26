@@ -2366,6 +2366,21 @@ done:
 }
 
 /**
+ * @brief Minimum rank after padding a nonempty tensor.
+ */
+static guint
+gst_tensor_transform_padded_rank (GstTensorTransform *filter)
+{
+  if (filter->data_padding.pad[PADDING_FRONT] ||
+      filter->data_padding.pad[PADDING_BACK])
+    return 3;
+  if (filter->data_padding.pad[PADDING_TOP] ||
+      filter->data_padding.pad[PADDING_BOTTOM])
+    return 2;
+  return 1;
+}
+
+/**
  * @brief Dimension conversion calculation
  * @param[in] filter "this" pointer
  * @param[in] direction GST_PAD_SINK if input->output conv
@@ -2482,14 +2497,7 @@ gst_tensor_transform_convert_dimension (GstTensorTransform * filter,
     case GTT_PADDING:
       if (direction == GST_PAD_SINK) {
         guint64 dim[NNS_TENSOR_PADDING_RANK_LIMIT];
-        guint padded_rank = 0;
-
-        if (filter->data_padding.pad[PADDING_FRONT] +
-            filter->data_padding.pad[PADDING_BACK] > 0)
-          padded_rank = 3;
-        else if (filter->data_padding.pad[PADDING_TOP] +
-            filter->data_padding.pad[PADDING_BOTTOM] > 0)
-          padded_rank = 2;
+        guint padded_rank = gst_tensor_transform_padded_rank (filter);
 
         for (i = 0; i < NNS_TENSOR_PADDING_RANK_LIMIT; i++) {
           dim[i] = in_info->dimension[i];
@@ -2514,6 +2522,17 @@ gst_tensor_transform_convert_dimension (GstTensorTransform * filter,
 
         for (i = 0; i < NNS_TENSOR_PADDING_RANK_LIMIT; i++)
           out_info->dimension[i] = (guint) dim[i];
+      } else if (in_info->dimension[0] != 0) {
+        /* Remove padding from the downstream shape, not from open caps. */
+        for (i = 0; i < NNS_TENSOR_PADDING_RANK_LIMIT; i++) {
+          guint pad = filter->data_padding.pad[2 * i] +
+              filter->data_padding.pad[2 * i + 1];
+
+          if (pad > 0 && in_info->dimension[i] <= pad)
+            return FALSE;
+
+          out_info->dimension[i] = in_info->dimension[i] - pad;
+        }
       }
       break;
     default:
@@ -2537,6 +2556,76 @@ gst_tensor_transform_convert_dimension (GstTensorTransform * filter,
 #endif
 
   return TRUE;
+}
+
+/**
+ * @brief Also advertise inputs with implicit trailing unit axes.
+ * @note The caller has already serialized the full shape and frees config
+ *       after this call. Only shorten the temporary reverse-query result.
+ */
+static GstCaps *
+gst_tensor_transform_short_padding_caps (GstTensorTransform *filter,
+    GstPad *pad, GstTensorsConfig *config, GstCaps *caps)
+{
+  const guint padded = gst_tensor_transform_padded_rank (filter);
+  guint ranks[NNS_TENSOR_SIZE_LIMIT], choices[NNS_TENSOR_SIZE_LIMIT];
+  guint i, j, combinations = 1;
+
+  if (config->info.num_tensors > NNS_TENSOR_SIZE_LIMIT)
+    return caps;
+
+  /* Each selected tensor can omit its own trailing unit axes. */
+  for (i = 0; i < config->info.num_tensors; i++) {
+    GstTensorInfo *info = gst_tensors_info_get_nth_info (&config->info, i);
+    guint rank = gst_tensor_dimension_get_rank (info->dimension);
+
+    ranks[i] = rank;
+    /* The caps serializer also fills trailing axes with ones up to rank 4
+     * for backward compatibility, even when padding needs fewer axes. */
+    if ((rank <= padded || rank == 4) &&
+        gst_tensor_transform_is_applied (filter, i))
+      rank = gst_tensor_dimension_get_min_rank (info->dimension);
+    choices[i] = ranks[i] - rank + 1;
+    combinations *= choices[i];
+
+    /** All dimensions share one string. Avoid exponential caps expansion
+     * on large batches. Keep type/count/rate and let set_caps validate
+     * the actual input by computing its padded output. */
+    if (combinations > 256) {
+      for (j = 0; j < gst_caps_get_size (caps); j++) {
+        GstStructure *st = gst_caps_get_structure (caps, j);
+
+        if (gst_structure_has_field (st, "dimensions"))
+          gst_structure_remove_field (st, "dimensions");
+      }
+      return caps;
+    }
+  }
+
+  /* The caller already emitted the full-rank combination (zero). */
+  for (j = 1; j < combinations; j++) {
+    GstCaps *alt;
+    guint index = j;
+
+    for (i = 0; i < config->info.num_tensors; i++) {
+      GstTensorInfo *info;
+      guint omit, k;
+
+      if (choices[i] == 1)
+        continue;
+      info = gst_tensors_info_get_nth_info (&config->info, i);
+      omit = index % choices[i];
+      index /= choices[i];
+      for (k = 0; k < choices[i] - 1; k++)
+        info->dimension[ranks[i] - 1 - k] = k < omit ? 0 : 1;
+    }
+
+    alt = gst_tensor_pad_possible_caps_from_config (pad, config);
+    if (alt)
+      caps = gst_caps_merge (caps, alt);
+  }
+
+  return caps;
 }
 
 /**
@@ -2583,6 +2672,7 @@ gst_tensor_transform_transform_caps (GstBaseTransform * trans,
     GstTensorsConfig in_config, out_config;
     GstTensorInfo *in_info, *out_info;
     GstCaps *out_caps;
+    gboolean possible = TRUE;
 
     structure = gst_caps_get_structure (caps, i);
     gst_tensors_config_from_structure (&in_config, structure);
@@ -2597,12 +2687,22 @@ gst_tensor_transform_transform_caps (GstBaseTransform * trans,
           in_info = gst_tensors_info_get_nth_info (&in_config.info, j);
           out_info = gst_tensors_info_get_nth_info (&out_config.info, j);
 
-          gst_tensor_transform_convert_dimension (filter, direction,
-              j, in_info, out_info);
+          if (!gst_tensor_transform_convert_dimension (filter, direction,
+                  j, in_info, out_info) && direction == GST_PAD_SRC) {
+            possible = FALSE;
+            break;
+          }
         }
       }
 
-      out_caps = gst_tensor_pad_possible_caps_from_config (pad, &out_config);
+      out_caps = possible ?
+          gst_tensor_pad_possible_caps_from_config (pad, &out_config) : NULL;
+
+      if (out_caps && direction == GST_PAD_SRC && filter->loaded &&
+          filter->mode == GTT_PADDING &&
+          gst_tensors_config_is_static (&out_config))
+        out_caps = gst_tensor_transform_short_padding_caps (filter, pad,
+            &out_config, out_caps);
     }
 
     if (out_caps) {
