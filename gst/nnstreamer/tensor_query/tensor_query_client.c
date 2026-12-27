@@ -295,13 +295,13 @@ gst_tensor_query_client_set_property (GObject * object, guint prop_id,
       self->topic = g_value_dup_string (value);
       break;
     case PROP_TIMEOUT:
-      self->timeout = g_value_get_uint (value);
+      g_atomic_int_set (&self->timeout, g_value_get_uint (value));
       break;
     case PROP_SILENT:
       self->silent = g_value_get_boolean (value);
       break;
     case PROP_MAX_REQUEST:
-      self->max_request = g_value_get_uint (value);
+      g_atomic_int_set (&self->max_request, g_value_get_uint (value));
       break;
     case PROP_MAX_BUFFERS:
       self->max_buffers = g_value_get_uint (value);
@@ -341,13 +341,13 @@ gst_tensor_query_client_get_property (GObject * object, guint prop_id,
       g_value_set_string (value, self->topic);
       break;
     case PROP_TIMEOUT:
-      g_value_set_uint (value, self->timeout);
+      g_value_set_uint (value, g_atomic_int_get (&self->timeout));
       break;
     case PROP_SILENT:
       g_value_set_boolean (value, self->silent);
       break;
     case PROP_MAX_REQUEST:
-      g_value_set_uint (value, self->max_request);
+      g_value_set_uint (value, g_atomic_int_get (&self->max_request));
       break;
     case PROP_MAX_BUFFERS:
       g_value_set_uint (value, self->max_buffers);
@@ -764,7 +764,7 @@ gst_tensor_query_client_chain (GstPad * pad,
   GstBuffer *out_buf = NULL;
   GstFlowReturn res = GST_FLOW_OK;
   nns_edge_data_h data_h = NULL;
-  guint i, num_tensors = 0, num_data = 0;
+  guint i, num_tensors = 0, num_data = 0, max_request;
   int ret = NNS_EDGE_ERROR_NONE;
   GstMemory *mem[NNS_TENSOR_SIZE_LIMIT];
   GstMapInfo map[NNS_TENSOR_SIZE_LIMIT];
@@ -783,7 +783,8 @@ gst_tensor_query_client_chain (GstPad * pad,
       !gst_tensor_query_client_reconnect (self))
     goto try_pop;
 
-  if (self->max_request > 0 && self->requested_num > self->max_request) {
+  max_request = g_atomic_int_get (&self->max_request);
+  if (max_request > 0 && self->requested_num > max_request) {
     nns_logi
         ("The processing speed of the query server is too slow. Drop the input buffer.");
     goto try_pop;
@@ -827,7 +828,7 @@ try_pop:
     nns_edge_data_destroy (data_h);
 
   data_h = g_async_queue_timeout_pop (self->msg_queue,
-      self->timeout * G_TIME_SPAN_MILLISECOND);
+      (guint) g_atomic_int_get (&self->timeout) * G_TIME_SPAN_MILLISECOND);
   if (data_h) {
     if (self->requested_num > 0)
       self->requested_num--;

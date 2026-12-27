@@ -179,7 +179,7 @@ gst_edgesrc_release_handle (GstEdgeSrc * self)
     self->edge_h = NULL;
   }
 
-  self->playing = FALSE;
+  g_atomic_int_set (&self->playing, FALSE);
 }
 
 /**
@@ -199,7 +199,7 @@ gst_edgesrc_init (GstEdgeSrc * self)
   self->msg_queue = g_async_queue_new ();
   self->max_buffers = DEFAULT_MAX_BUFFERS;
   self->connect_type = DEFAULT_CONNECT_TYPE;
-  self->playing = FALSE;
+  g_atomic_int_set (&self->playing, FALSE);
   self->custom_lib = NULL;
   self->custom_props = NULL;
   self->edge_h = NULL;
@@ -336,7 +336,7 @@ gst_edgesrc_change_state (GstElement * element, GstStateChange transition)
   switch (transition) {
     case GST_STATE_CHANGE_PAUSED_TO_PLAYING:
       GST_INFO_OBJECT (self, "State changed from PAUSED to PLAYING.");
-      self->playing = TRUE;
+      g_atomic_int_set (&self->playing, TRUE);
       break;
     default:
       break;
@@ -347,7 +347,7 @@ gst_edgesrc_change_state (GstElement * element, GstStateChange transition)
   switch (transition) {
     case GST_STATE_CHANGE_PLAYING_TO_PAUSED:
       GST_INFO_OBJECT (self, "State changed from PLAYING to PAUSED.");
-      self->playing = FALSE;
+      g_atomic_int_set (&self->playing, FALSE);
       break;
     default:
       break;
@@ -390,7 +390,7 @@ _nns_edge_event_cb (nns_edge_event_h event_h, void *user_data)
     }
     case NNS_EDGE_EVENT_CONNECTION_CLOSED:
     {
-      self->playing = FALSE;
+      g_atomic_int_set (&self->playing, FALSE);
       break;
     }
     default:
@@ -463,7 +463,7 @@ gst_edgesrc_start (GstBaseSrc * basesrc)
     return FALSE;
   }
 
-  self->playing = TRUE;
+  g_atomic_int_set (&self->playing, TRUE);
   return TRUE;
 }
 
@@ -512,7 +512,7 @@ gst_edgesrc_create (GstBaseSrc * basesrc, guint64 offset, guint size,
 next_data:
   gst_tensors_config_init (&config);
 
-  while (self->playing && !data_h) {
+  while (g_atomic_int_get (&self->playing) && !data_h) {
     data_h = g_async_queue_timeout_pop (self->msg_queue, G_USEC_PER_SEC);
   }
 

@@ -168,7 +168,7 @@ gst_tensor_query_serversrc_init (GstTensorQueryServerSrc * src)
   src->configured = FALSE;
   src->msg_queue = g_async_queue_new ();
   src->max_buffers = DEFAULT_MAX_BUFFERS;
-  src->playing = FALSE;
+  g_atomic_int_set (&src->playing, FALSE);
   src->caps = NULL;
   gst_tensors_config_init (&src->config);
   src->is_tensor = FALSE;
@@ -310,7 +310,7 @@ gst_tensor_query_serversrc_change_state (GstElement * element,
       gst_tensor_query_serversrc_set_caps (bsrc, caps);
       gst_caps_unref (caps);
 
-      src->playing = TRUE;
+      g_atomic_int_set (&src->playing, TRUE);
       break;
     case GST_STATE_CHANGE_READY_TO_PAUSED:
       if (!_gst_tensor_query_serversrc_start (src)) {
@@ -330,7 +330,7 @@ gst_tensor_query_serversrc_change_state (GstElement * element,
 
   switch (transition) {
     case GST_STATE_CHANGE_PLAYING_TO_PAUSED:
-      src->playing = FALSE;
+      g_atomic_int_set (&src->playing, FALSE);
       gst_tensor_query_server_release_edge_handle (src->src_id);
 
       /* The clients of the queued requests are gone with the edge handle. */
@@ -469,7 +469,7 @@ _gst_tensor_query_serversrc_get_buffer (GstTensorQueryServerSrc * src)
   GstCaps *caps;
   int ret;
 
-  while (src->playing && !data_h) {
+  while (g_atomic_int_get (&src->playing) && !data_h) {
     data_h = g_async_queue_timeout_pop (src->msg_queue,
         DEFAULT_DATA_POP_TIMEOUT);
   }
@@ -565,7 +565,7 @@ gst_tensor_query_serversrc_create (GstPushSrc * psrc, GstBuffer ** outbuf)
   /* A request that cannot be pushed is dropped; keep serving the others. */
   do {
     *outbuf = _gst_tensor_query_serversrc_get_buffer (src);
-  } while (*outbuf == NULL && src->playing);
+  } while (*outbuf == NULL && g_atomic_int_get (&src->playing));
 
   if (*outbuf == NULL) {
     sret = gst_element_get_state (GST_ELEMENT (psrc), &state, NULL, 0);
