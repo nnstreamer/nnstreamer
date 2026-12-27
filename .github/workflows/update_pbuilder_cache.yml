@@ -1,4 +1,4 @@
-name: Update pbuilder cache once a day
+name: Daily Ubuntu pdebuild
 
 on:
   schedule:
@@ -31,9 +31,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
       - name: make cache dir for pbuilder
         ## prevent permission error
         run: sudo mkdir --mode a=rwx --parents /var/cache/pbuilder
@@ -113,16 +110,7 @@ jobs:
             /var/cache/pbuilder/base.tgz
           key: pbuilder-cache-${{ matrix.os }}-${{ matrix.distroname }}-${{ matrix.arch }}-${{ hashFiles('**/debian/control') }}-${{ steps.get-date.outputs.date }}
 
-      - name: generate badge
-        run: |
-          pip install pybadges setuptools
-          if [ '${{ steps.pdebuild.outcome }}' == 'success' ]; then
-            python3 -m pybadges --left-text=test --right-text=success --right-color=green > ~/daily_build/pdebuild_result.svg
-          else
-            python3 -m pybadges --left-text=test --right-text=failure --right-color=red > ~/daily_build/pdebuild_result.svg
-          fi
-
-      # The published result, log and badge are single files: keep them for the
+      # The published result and log are single files: keep them for the
       # jammy build as before, rather than whichever matrix leg finishes last.
       - name: Release daily build result to release.nnstreamer.com
         if: steps.pdebuild.outcome == 'success' && matrix.distroname == 'jammy'
@@ -142,13 +130,3 @@ jobs:
           dest: logs/
           s3_id: ${{ secrets.AWS_S3_ACCESS_KEY_ID }}
           s3_key: ${{ secrets.AWS_S3_SECRET_ACCESS_KEY }}
-
-      - name: update daily result badge
-        if: matrix.distroname == 'jammy'
-        uses: ./.github/actions/gitpush
-        with:
-          source: ~/daily_build/pdebuild_result.svg
-          dest: testresult
-          message: "${{ steps.get-date.outputs.date }} : Update ubuntu daily build result."
-          taos_account: ${{ secrets.TAOS_ACCOUNT }}
-          taos_account_token: ${{ secrets.TAOS_ACCOUNT_TOKEN }}

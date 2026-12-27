@@ -154,16 +154,6 @@ jobs:
           /var/cache/yocto/persistent
         key: yocto-cache-yocto-5.0.19
 
-    - name: generate badge
-      if: contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event_name) && steps.yocto-build.outcome != 'skipped'
-      run: |
-        pip install pybadges setuptools
-        if [ '${{ steps.yocto-build.outcome }}' == 'success' ]; then
-          python3 -m pybadges --left-text=test --right-text=success --right-color=green > ~/daily_build/yocto_build_result.svg
-        else
-          python3 -m pybadges --left-text=test --right-text=failure --right-color=red > ~/daily_build/yocto_build_result.svg
-        fi
-
     - name: Release daily build result to release.nnstreamer.com
       if: contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event_name) && steps.yocto-build.outcome == 'success'
       uses: ./.github/actions/s3_upload
@@ -183,13 +173,3 @@ jobs:
         s3_id: ${{ secrets.AWS_S3_ACCESS_KEY_ID }}
         s3_key: ${{ secrets.AWS_S3_SECRET_ACCESS_KEY }}
         s3_option: --recursive
-
-    - name: update daily result badge
-      if: contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event_name) && steps.yocto-build.outcome != 'skipped'
-      uses: ./.github/actions/gitpush
-      with:
-        source: ~/daily_build/yocto_build_result.svg
-        dest: testresult
-        message: "Update yocto daily build result."
-        taos_account: ${{ secrets.TAOS_ACCOUNT }}
-        taos_account_token: ${{ secrets.TAOS_ACCOUNT_TOKEN }}
