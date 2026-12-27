@@ -2579,7 +2579,7 @@ gst_tensor_transform_short_padding_caps (GstTensorTransform *filter,
     guint rank = gst_tensor_dimension_get_rank (info->dimension);
 
     ranks[i] = rank;
-    /* The caps serializer also fills trailing axes with ones up to rank 4
+    /** The caps serializer also fills trailing axes with ones up to rank 4
      * for backward compatibility, even when padding needs fewer axes. */
     if ((rank <= padded || rank == 4) &&
         gst_tensor_transform_is_applied (filter, i))
