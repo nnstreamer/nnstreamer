@@ -939,6 +939,7 @@ gst_mqtt_src_create (GstBaseSrc * basesrc, guint64 offset, guint size,
 {
   GstMqttSrc *self = GST_MQTT_SRC (basesrc);
   gint64 elapsed = self->mqtt_sub_timeout;
+  gboolean has_err;
   GstCaps *caps;
   UNUSED (offset);
   UNUSED (size);
@@ -966,7 +967,7 @@ gst_mqtt_src_create (GstBaseSrc * basesrc, guint64 offset, guint size,
 
       /** This buffer is coming from the past. Drop it. */
       if (!_is_gst_buffer_timestamp_valid (*buf)) {
-        if (self->debug) {
+        if (gst_mqtt_src_get_debug (self)) {
           gchar *topic = gst_mqtt_src_dup_sub_topic (self);
 
           GST_DEBUG_OBJECT (self,
@@ -1018,18 +1019,24 @@ gst_mqtt_src_create (GstBaseSrc * basesrc, guint64 offset, guint size,
        *      is needed.
        */
       break;
-    } else if (self->err) {
-      break;
     }
+
+    g_mutex_lock (&self->mqtt_src_mutex);
+    has_err = (self->err != NULL);
+    g_mutex_unlock (&self->mqtt_src_mutex);
+    if (has_err)
+      break;
     elapsed = elapsed - DEFAULT_MQTT_SUB_TIMEOUT_MIN;
   }
 
   if (*buf == NULL) {
     /** @todo: Send EoS here */
+    g_mutex_lock (&self->mqtt_src_mutex);
     if (!self->err)
       self->err = g_error_new (self->gquark_err_tag, GST_FLOW_EOS,
           "%s: Timeout for receiving a message has been expired. Regarding as an error",
           __func__);
+    g_mutex_unlock (&self->mqtt_src_mutex);
     goto ret_flow_err;
   }
 
@@ -1046,10 +1053,12 @@ gst_mqtt_src_create (GstBaseSrc * basesrc, guint64 offset, guint size,
   return GST_FLOW_OK;
 
 ret_flow_err:
+  g_mutex_lock (&self->mqtt_src_mutex);
   if (self->err) {
     g_printerr ("%s: %s\n", g_quark_to_string (self->err->domain),
         self->err->message);
   }
+  g_mutex_unlock (&self->mqtt_src_mutex);
   return GST_FLOW_ERROR;
 }
 
@@ -1063,7 +1072,7 @@ gst_mqtt_src_query (GstBaseSrc * basesrc, GstQuery * query)
   GstMqttSrc *self = GST_MQTT_SRC (basesrc);
   gboolean res = FALSE;
 
-  if (self->debug)
+  if (gst_mqtt_src_get_debug (self))
     GST_DEBUG_OBJECT (self, "Got %s event", gst_query_type_get_name (type));
 
   switch (type) {
@@ -1077,7 +1086,7 @@ gst_mqtt_src_query (GstBaseSrc * basesrc, GstQuery * query)
       }
       g_mutex_unlock (&self->mqtt_src_mutex);
 
-      if (self->debug) {
+      if (gst_mqtt_src_get_debug (self)) {
         GST_DEBUG_OBJECT (self,
             "Reporting latency min %" GST_TIME_FORMAT ", max %" GST_TIME_FORMAT,
             GST_TIME_ARGS (min_latency), GST_TIME_ARGS (max_latency));
@@ -1105,7 +1114,7 @@ gst_mqtt_src_query (GstBaseSrc * basesrc, GstQuery * query)
 static gboolean
 gst_mqtt_src_get_debug (GstMqttSrc * self)
 {
-  return self->debug;
+  return g_atomic_int_get (&self->debug);
 }
 
 /**
@@ -1114,7 +1123,7 @@ gst_mqtt_src_get_debug (GstMqttSrc * self)
 static void
 gst_mqtt_src_set_debug (GstMqttSrc * self, const gboolean flag)
 {
-  self->debug = flag;
+  g_atomic_int_set (&self->debug, flag);
 }
 
 /**
@@ -1547,7 +1556,7 @@ cb_mqtt_on_message_arrived (void *context, char *topic_name, int topic_len,
     _update_recv_caps (self, caps_str);
 
   /** Timestamp synchronization */
-  if (self->debug) {
+  if (gst_mqtt_src_get_debug (self)) {
     GstClockTime base_time = gst_element_get_base_time (GST_ELEMENT (self));
 
     if (clock) {
@@ -1950,7 +1959,7 @@ _put_timestamp_on_gst_buf (GstMqttSrc * self, GstMQTTMessageHdr * hdr,
 
   buf->duration = hdr->duration;
 
-  if (self->debug) {
+  if (gst_mqtt_src_get_debug (self)) {
     GstClockTime base_time = gst_element_get_base_time (GST_ELEMENT (self));
     gchar *topic = gst_mqtt_src_dup_sub_topic (self);
     GstClock *clock;

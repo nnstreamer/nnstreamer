@@ -891,7 +891,7 @@ _put_timestamp_to_msg_buf_hdr (GstMqttSink * self, GstBuffer * gst_buf,
   hdr->pts = GST_BUFFER_PTS_IS_VALID (gst_buf) ?
       GST_BUFFER_PTS (gst_buf) : GST_CLOCK_TIME_NONE;
 
-  if (self->debug) {
+  if (gst_mqtt_sink_get_debug (self)) {
     GstClockTime base_time = gst_element_get_base_time (GST_ELEMENT (self));
     gchar *topic = gst_mqtt_sink_dup_pub_topic (self);
     GstClock *clock;
@@ -1156,7 +1156,7 @@ gst_mqtt_sink_set_caps (GstBaseSink * basesink, GstCaps * caps)
 static gboolean
 gst_mqtt_sink_get_debug (GstMqttSink * self)
 {
-  return self->debug;
+  return g_atomic_int_get (&self->debug);
 }
 
 /**
@@ -1165,7 +1165,7 @@ gst_mqtt_sink_get_debug (GstMqttSink * self)
 static void
 gst_mqtt_sink_set_debug (GstMqttSink * self, const gboolean flag)
 {
-  self->debug = flag;
+  g_atomic_int_set (&self->debug, flag);
 }
 
 /**

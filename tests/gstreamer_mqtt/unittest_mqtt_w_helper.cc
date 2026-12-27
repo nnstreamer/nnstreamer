@@ -2173,6 +2173,81 @@ TEST (testMqttSinkWithHelper, propertiesReplacedWhileStreaming)
 }
 
 /**
+ * @brief Keep switching the debug property of @a sink on and off until churn_stop is set
+ */
+static void
+_churn_debug_property (GstElement *sink)
+{
+  gboolean debug = FALSE;
+
+  while (!churn_stop.load ()) {
+    debug = !debug;
+    g_object_set (sink, "debug", debug, NULL);
+    churn_rounds++;
+    g_usleep (10);
+  }
+}
+
+#ifndef GST_DISABLE_GST_DEBUG
+/**
+ * @brief Push a buffer with the debug property set to @a debug
+ * @return the number of messages mqttsink logged for it
+ */
+static gint
+_count_logs_of_push (GstHarness *h, gboolean debug)
+{
+  guint removed;
+
+  g_object_set (h->element, "debug", debug, NULL);
+  removed = _start_log_capture ();
+  EXPECT_EQ (gst_harness_push (h, gst_harness_create_buffer (h, 64)), GST_FLOW_OK);
+  _stop_log_capture (removed);
+
+  return log_capture_count;
+}
+#endif
+
+/**
+ * @brief Test streaming while another thread keeps switching the debug property, and the last value taking effect
+ */
+TEST (testMqttSinkWithHelper, debugChangedWhileStreaming)
+{
+  const int count = 400;
+  GstHarness *h = gst_harness_new ("mqttsink");
+  std::atomic<int> failures (0);
+
+  ASSERT_TRUE (h != NULL);
+  GstMqttTestHelper::getInstance ().initFailFlags ();
+  GstMqttTestHelper::getInstance ().resetSendRecord ();
+
+  churn_stop = false;
+  churn_rounds = 0;
+  std::thread churner (_churn_debug_property, h->element);
+  for (int waited = 0; churn_rounds.load () == 0; waited++) {
+    if (waited >= 30000)
+      g_error ("the debug property was not set within 30 s: a deadlock in mqttsink?");
+    g_usleep (1000);
+  }
+
+  push_progress = 0;
+  std::thread pusher (_push_buffers, h, count, &failures);
+  _wait_pushes_or_abort (30);
+  pusher.join ();
+  churn_stop = true;
+  churner.join ();
+
+  EXPECT_EQ (failures.load (), 0);
+  EXPECT_EQ (GstMqttTestHelper::getInstance ().getSendCount (), count);
+  EXPECT_GT (churn_rounds.load (), 1);
+#ifndef GST_DISABLE_GST_DEBUG
+  gint quiet = _count_logs_of_push (h, FALSE);
+  EXPECT_EQ (_count_logs_of_push (h, TRUE), quiet + 1);
+#endif
+
+  gst_harness_teardown (h);
+}
+
+/**
  * @brief Test mqttsink's default pub-topic surviving a stop/start cycle without a double free (E5)
  */
 TEST (testMqttSink, defaultPubTopic)
