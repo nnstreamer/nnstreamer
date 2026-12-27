@@ -1,0 +1,79 @@
+name: Daily GBS downstream
+
+on:
+  schedule:
+    # 06:00 AM (KST) Mon-Fri
+    - cron: "00 21 * * 0-4"
+
+  # Allow manually triggering the workflow
+  workflow_dispatch:
+
+jobs:
+  downstream:
+    name: Build nntrainer, ML API and ML Agent (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [ x86_64, armv7l, aarch64 ]
+
+    runs-on: ubuntu-24.04
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: prepare GBS
+      run: |
+        echo "deb [trusted=yes] http://download.tizen.org/tools/latest-release/Ubuntu_24.04/ /" | sudo tee /etc/apt/sources.list.d/tizen.list
+        sudo apt-get update
+        sudo apt-get install -y gbs
+        cp .github/workflows/tizen.gbs.conf ~/.gbs.conf
+
+    # The builds below take the nnstreamer packages from the local GBS
+    # repository that this step fills. daily_gbs_*.yml runs the unit tests, so
+    # a failing test there does not keep the downstream projects unbuilt.
+    - name: Run nnstreamer GBS build
+      id: nnstreamer
+      run: gbs build --skip-srcrpm --define "unit_test 0" --define "_skip_debug_rpm 1" -A ${{ matrix.arch }}
+
+    - name: Get nntrainer
+      uses: actions/checkout@v4
+      with:
+        repository: nnstreamer/nntrainer
+        path: nntrainer
+
+    - name: Run nntrainer GBS build
+      run: |
+        pushd nntrainer
+        gbs build --skip-srcrpm -A ${{ matrix.arch }} ${{ matrix.arch == 'x86_64' && '--define "unit_test 1"' || '' }}
+        popd
+
+    # One failing project must not hide the result of the next one.
+    - name: Get ML API
+      if: ${{ !cancelled() && steps.nnstreamer.outcome == 'success' }}
+      uses: actions/checkout@v4
+      with:
+        repository: nnstreamer/api
+        path: api
+
+    - name: Run ML API GBS build
+      if: ${{ !cancelled() && steps.nnstreamer.outcome == 'success' }}
+      run: |
+        pushd api
+        gbs build --skip-srcrpm --define "_skip_debug_rpm 1" -A ${{ matrix.arch }} ${{ matrix.arch == 'x86_64' && '--define "unit_test 1"' || '' }}
+        popd
+
+    - name: Get ML Agent
+      if: ${{ !cancelled() && steps.nnstreamer.outcome == 'success' }}
+      uses: actions/checkout@v4
+      with:
+        repository: nnstreamer/deviceMLOps.MLAgent
+        path: mlops-agent
+
+    # mlops-agent.spec defines unit_test 1 itself, so its unit tests run on
+    # every arch regardless of a --define on the command line.
+    - name: Run ML Agent GBS build
+      if: ${{ !cancelled() && steps.nnstreamer.outcome == 'success' }}
+      run: |
+        pushd mlops-agent
+        gbs build --skip-srcrpm --define "_skip_debug_rpm 1" -A ${{ matrix.arch }}
+        popd

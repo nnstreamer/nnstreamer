@@ -1,0 +1,58 @@
+name: Publish test coverage
+
+on:
+  workflow_run:
+    workflows: [ "Daily GBS x86_64" ]
+    types: [ completed ]
+    branches: [ main ]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  publish:
+    # A pull request can define a workflow of the same name and reach this one,
+    # which holds secrets. Accept only the scheduled or manual run of this repo.
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event.workflow_run.event)
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v4
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+
+    - name: get the coverage package
+      uses: actions/download-artifact@v4
+      with:
+        name: coverage-rpm
+        path: ${{ runner.temp }}/testresult
+        run-id: ${{ github.event.workflow_run.id }}
+        github-token: ${{ github.token }}
+
+    - name: extract test coverage result
+      run: |
+        sudo apt-get update && sudo apt-get install -y rpm2cpio cpio
+        pip install pybadges beautifulsoup4 setuptools
+        pushd "${RUNNER_TEMP}/testresult"
+        rpm2cpio *-coverage*.rpm | cpio -idv --no-absolute-filenames
+        popd
+        result="${RUNNER_TEMP}/testresult/usr/share/nnstreamer/unittest/result"
+        python3 .github/workflows/gen_coverage_badge.py "${result}/index.html" "${result}/coverage_badge.svg"
+
+    - name: get date
+      id: get-date
+      run: |
+        echo "date=$(date +'%Y-%m-%d')" >> $GITHUB_OUTPUT
+
+    - name: update test coverage result to github.io
+      uses: ./.github/actions/gitpush
+      with:
+        source: ${{ runner.temp }}/testresult/usr/share/nnstreamer/unittest/result/*
+        dest: testresult
+        message: "${{ steps.get-date.outputs.date }} : Update test coverage result."
+        taos_account: ${{ secrets.TAOS_ACCOUNT }}
+        taos_account_token: ${{ secrets.TAOS_ACCOUNT_TOKEN }}

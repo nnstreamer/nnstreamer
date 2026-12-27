@@ -1,0 +1,17 @@
+name: Daily GBS aarch64
+
+on:
+  schedule:
+    # 05:00 AM (KST) Mon-Fri
+    - cron: "00 20 * * 0-4"
+
+  # Allow manually triggering the workflow
+  workflow_dispatch:
+
+jobs:
+  daily:
+    uses: ./.github/workflows/gbs_daily_build.yml
+    with:
+      arch: aarch64
+      gbs_build_option: '--define "unit_test 1"'
+    secrets: inherit
