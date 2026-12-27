@@ -150,6 +150,12 @@ gst_tensor_sparse_to_dense_with_limit (GstTensorMetaInfo *meta, GstMemory *mem,
       case _NNS_FLOAT64:
         ((double *) output)[index] = ((double *) input)[i];
         break;
+#ifdef FLOAT16_SUPPORT
+      case _NNS_FLOAT16:
+        memcpy (output + index * element_size, input + i * element_size,
+            element_size);
+        break;
+#endif
       case _NNS_FLOAT32:
         ((float *) output)[index] = ((float *) input)[i];
         break;
@@ -273,6 +279,20 @@ gst_tensor_sparse_from_dense (GstTensorMetaInfo * meta, GstMemory * mem)
           nnz += 1;
         }
         break;
+#ifdef FLOAT16_SUPPORT
+      case _NNS_FLOAT16:
+      {
+        guint16 bits;
+
+        /** Ignore the sign of zero, but preserve all other binary16 bits. */
+        memcpy (&bits, map.data + i * element_size, sizeof (bits));
+        if (bits & 0x7fff) {
+          ((guint16 *) values)[nnz] = bits;
+          indices[nnz++] = i;
+        }
+        break;
+      }
+#endif
       case _NNS_FLOAT32:
         if (((float *) map.data)[i] != 0) {
           ((float *) values)[nnz] = ((float *) map.data)[i];
