@@ -13407,7 +13407,7 @@ TEST (testStreamBuffers, tensorsNormal)
   GstMemory *mem;
   GstTensorMemory input[NNS_TENSOR_SIZE_LIMIT];
   GstMapInfo info;
-  guint mode_idx, i, j;
+  guint mode_idx, i;
   const GstTensorDecoderDef *fb_dec;
   const NNStreamerExternalConverter *fb_conv;
 
@@ -13459,9 +13459,10 @@ TEST (testStreamBuffers, tensorsNormal)
     /** Check data */
     for (i = 0; i < config.info.num_tensors; i++) {
       mem = gst_buffer_peek_memory (conv_out_buf, i);
+      ASSERT_EQ (gst_memory_get_sizes (mem, NULL, NULL), sizeof (aggr_test_frames[i]));
       ASSERT_TRUE (gst_memory_map (mem, &info, GST_MAP_READ));
-      for (j = 0; j < 48; j++)
-        EXPECT_EQ (((gint *) info.data)[j], aggr_test_frames[i][j]);
+      /* A serialized tensor may start at an unaligned address. */
+      EXPECT_EQ (memcmp (info.data, aggr_test_frames[i], info.size), 0);
       gst_memory_unmap (mem, &info);
     }
 
