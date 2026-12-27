@@ -10,6 +10,8 @@
  */
 
 #include <gtest/gtest.h>
+#include <cfloat>
+#include <cmath>
 #include <glib.h>
 #include <glib/gstdio.h>
 #include <gst/gst.h>
@@ -36,8 +38,35 @@ static const gchar shared_key[] = "mobilenet";
 static const guint float_golden = 951U;
 /** @brief The last float output (1001 classes of model_name3) at each sink */
 static gfloat float_out[2][1001];
+/**
+ * @brief The largest relative difference between two outputs of one interpreter.
+ *        The CPU softmax rounds differently with the alignment of the output buffer,
+ *        and malloc of 32-bit ARM aligns to 8 bytes, half a NEON vector. This changed
+ *        a score by up to 3 epsilons in TF-Lite 2.18, and XNNPACK by more than 80.
+ */
+static const gfloat same_output_max_diff = 16 * FLT_EPSILON;
 static guint res[2];
 static guint num_data[2];
+
+/**
+ * @brief helper to get the largest relative difference of the scores, NaN if any is NaN
+ */
+static gfloat
+_get_max_diff (const gfloat *a, const gfloat *b)
+{
+  gfloat diff, max_diff = 0.0f;
+  guint i;
+
+  for (i = 0; i < G_N_ELEMENTS (float_out[0]); i++) {
+    if (a[i] == b[i])
+      continue;
+    diff = ABS (a[i] - b[i]) / MAX (ABS (a[i]), ABS (b[i]));
+    if (std::isnan (diff))
+      return diff;
+    max_diff = MAX (max_diff, diff);
+  }
+  return max_diff;
+}
 
 /**
  * @brief callback for tensor sink to get arg max
@@ -506,6 +535,25 @@ TEST (nnstreamerFilterSharedModel, tfliteReloadUnmatched_n)
   gst_object_unref (pipeline);
 }
 
+#ifdef TFLITE_XNNPACK_DELEGATE_SUPPORTED
+/**
+ * @brief helper to check if XNNPACK can run on this system
+ * @details On 32-bit ARM, XNNPACK needs the CPU list of sysfs to detect NEON.
+ * Without sysfs, as in a GBS build root, TF-Lite creates no XNNPACK delegate
+ * and the filter runs without it.
+ */
+static gboolean
+_is_xnnpack_available (void)
+{
+#ifdef __arm__
+  return g_file_test ("/sys/devices/system/cpu/possible", G_FILE_TEST_EXISTS)
+         || g_file_test ("/sys/devices/system/cpu/present", G_FILE_TEST_EXISTS);
+#else
+  return TRUE;
+#endif
+}
+#endif
+
 /**
  * @brief Test filters sharing a key and a model with different delegates (XNNPACK on
  *        filter2 only) keep the golden through a reload from either of them, and
@@ -546,8 +594,10 @@ TEST (nnstreamerFilterSharedModel, tfliteSharedReloadDiffDelegate)
 
 #ifdef TFLITE_XNNPACK_DELEGATE_SUPPORTED
   /* equal outputs mean filter2 silently ran without XNNPACK */
-  ASSERT_NE (memcmp (out_plain, out_xnnpack, sizeof (out_plain)), 0)
-      << "Delegate:XNNPACK does not change the output.";
+  if (_is_xnnpack_available ()) {
+    ASSERT_GT (_get_max_diff (out_plain, out_xnnpack), same_output_max_diff)
+        << "Delegate:XNNPACK does not change the output.";
+  }
 #else
   GTEST_SKIP () << "The TF-Lite sub-plugin is built without XNNPACK.";
 #endif
@@ -591,7 +641,7 @@ TEST (nnstreamerFilterSharedModel, tfliteSharedReloadDiffDelegate)
   EXPECT_EQ (res[0], float_golden);
   EXPECT_EQ (res[1], float_golden);
   /* one interpreter for both */
-  EXPECT_EQ (memcmp (float_out[0], float_out[1], sizeof (float_out[0])), 0);
+  EXPECT_LE (_get_max_diff (float_out[0], float_out[1]), same_output_max_diff);
   memset (res, 0, sizeof (res));
 
   /* reload the same model (no other one matches) through the filter without the delegate */
@@ -603,8 +653,8 @@ TEST (nnstreamerFilterSharedModel, tfliteSharedReloadDiffDelegate)
   EXPECT_TRUE (_play_until_buffers (pipeline, RELOAD_NUM_BUFFERS));
   EXPECT_EQ (res[0], float_golden);
   EXPECT_EQ (res[1], float_golden);
-  EXPECT_EQ (memcmp (float_out[0], out_plain, sizeof (out_plain)), 0);
-  EXPECT_EQ (memcmp (float_out[1], out_plain, sizeof (out_plain)), 0);
+  EXPECT_LE (_get_max_diff (float_out[0], out_plain), same_output_max_diff);
+  EXPECT_LE (_get_max_diff (float_out[1], out_plain), same_output_max_diff);
   memset (res, 0, sizeof (res));
 
   /* reload through the filter with the delegate */
@@ -616,8 +666,8 @@ TEST (nnstreamerFilterSharedModel, tfliteSharedReloadDiffDelegate)
   EXPECT_TRUE (_play_until_buffers (pipeline, RELOAD_NUM_BUFFERS));
   EXPECT_EQ (res[0], float_golden);
   EXPECT_EQ (res[1], float_golden);
-  EXPECT_EQ (memcmp (float_out[0], out_xnnpack, sizeof (out_xnnpack)), 0);
-  EXPECT_EQ (memcmp (float_out[1], out_xnnpack, sizeof (out_xnnpack)), 0);
+  EXPECT_LE (_get_max_diff (float_out[0], out_xnnpack), same_output_max_diff);
+  EXPECT_LE (_get_max_diff (float_out[1], out_xnnpack), same_output_max_diff);
 
   EXPECT_EQ (setPipelineStateSync (pipeline, GST_STATE_NULL, UNITTEST_STATECHANGE_TIMEOUT), 0);
 
@@ -675,7 +725,7 @@ TEST (nnstreamerFilterSharedModel, tfliteSharedReloadDiffDelegateUnmatched_n)
   EXPECT_EQ (res[0], float_golden);
   EXPECT_EQ (res[1], float_golden);
   /* one interpreter for both */
-  EXPECT_EQ (memcmp (float_out[0], float_out[1], sizeof (float_out[0])), 0);
+  EXPECT_LE (_get_max_diff (float_out[0], float_out[1]), same_output_max_diff);
   memset (res, 0, sizeof (res));
 
   /* refused reload (quant vs float) through either filter keeps the model property */
@@ -700,7 +750,7 @@ TEST (nnstreamerFilterSharedModel, tfliteSharedReloadDiffDelegateUnmatched_n)
     /* both cores still run the old, still-alive interpreter */
     EXPECT_EQ (res[0], float_golden);
     EXPECT_EQ (res[1], float_golden);
-    EXPECT_EQ (memcmp (float_out[0], float_out[1], sizeof (float_out[0])), 0);
+    EXPECT_LE (_get_max_diff (float_out[0], float_out[1]), same_output_max_diff);
   }
 
   EXPECT_EQ (setPipelineStateSync (pipeline, GST_STATE_NULL, UNITTEST_STATECHANGE_TIMEOUT), 0);
