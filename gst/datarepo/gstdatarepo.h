@@ -45,5 +45,11 @@ gst_data_repo_get_data_type_from_caps (const GstCaps * caps);
 gboolean
 gst_data_repo_is_valid_image_location (const gchar * location);
 
+/**
+ * @brief Get the file name of the image at the index from a valid location.
+ */
+gchar *
+gst_data_repo_get_image_filename (const gchar * location, guint index);
+
 G_END_DECLS
 #endif /* __GST_DATA_REPO_H__ */

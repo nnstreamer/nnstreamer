@@ -989,7 +989,6 @@ error:
 static gchar *
 gst_data_repo_src_get_image_filename (GstDataRepoSrc * src)
 {
-  gchar *filename = NULL;
   guint shuffled_index = 0;
   g_return_val_if_fail (src != NULL, NULL);
   g_return_val_if_fail (src->data_type == GST_DATA_REPO_DATA_IMAGE, NULL);
@@ -1003,17 +1002,8 @@ gst_data_repo_src_get_image_filename (GstDataRepoSrc * src)
   else
     shuffled_index = 0;         /* Used for initial file open verification */
 
-#ifdef __GNUC__
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-#endif
   /* let's set value by property */
-  filename = g_strdup_printf (src->filename, shuffled_index);
-#ifdef __GNUC__
-#pragma GCC diagnostic pop
-#endif
-
-  return filename;
+  return gst_data_repo_get_image_filename (src->filename, shuffled_index);
 }
 
 /**
