@@ -4,6 +4,12 @@ on:
   pull_request:
     branches: [ main ]
 
+  schedule:
+    # 05:30 AM (KST) Mon-Fri
+    - cron: "30 20 * * 0-4"
+
+  workflow_dispatch:
+
 jobs:
   build:
     runs-on: ubuntu-22.04
@@ -14,9 +20,13 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha }}
         fetch-depth: -${{ github.event.pull_request.commits }}
     - name: Check if rebuild required
+      if: github.event_name == 'pull_request'
       uses: ./.github/actions/check-rebuild
       with:
         mode: android
+    - name: Always build when it is not a pull request
+      if: github.event_name != 'pull_request'
+      run: echo "rebuild=1" >> "$GITHUB_ENV"
     - if: env.rebuild == '1'
       uses: nttld/setup-ndk@v1
       with:
