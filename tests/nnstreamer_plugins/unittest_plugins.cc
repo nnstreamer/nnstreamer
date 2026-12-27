@@ -19134,6 +19134,106 @@ _demux_pop_warning (GstBus *bus)
 }
 
 /**
+ * @brief Check the segment on both pads created by the first input buffer.
+ * @details At twice normal speed a buffer at 9 s runs at 2 + (9 - 5) / 2 = 4 s.
+ *          Byte positions in the input do not describe either smaller output.
+ */
+static void
+_check_initial_pad_segments (GstHarness *h, gsize size, GstFormat format)
+{
+  GstSegment segment;
+  gst_segment_init (&segment, format);
+  segment.start = format == GST_FORMAT_TIME ? 5 * GST_SECOND : 100;
+  segment.position = segment.start;
+  segment.base = 2 * GST_SECOND;
+  segment.rate = 2.0;
+  GstEvent *event = gst_event_new_segment (&segment);
+  guint32 seqnum = gst_event_get_seqnum (event);
+  ASSERT_TRUE (gst_harness_push_event (h, event));
+
+  GstBuffer *buf = gst_harness_create_buffer (h, size);
+  GST_BUFFER_PTS (buf) = 9 * GST_SECOND;
+  ASSERT_EQ (gst_harness_push (h, buf), GST_FLOW_OK);
+
+  for (const char *name : { "src_0", "src_1" }) {
+    GstPad *pad = gst_element_get_static_pad (h->element, name);
+    ASSERT_NE (pad, nullptr);
+    GstEvent *stored = gst_pad_get_sticky_event (pad, GST_EVENT_SEGMENT, 0);
+    gst_object_unref (pad);
+    ASSERT_NE (stored, nullptr);
+
+    const GstSegment *actual;
+    gst_event_parse_segment (stored, &actual);
+    EXPECT_EQ (actual->format, GST_FORMAT_TIME);
+    if (format == GST_FORMAT_TIME) {
+      EXPECT_EQ (gst_event_get_seqnum (stored), seqnum);
+      EXPECT_TRUE (gst_segment_is_equal (actual, &segment));
+      EXPECT_EQ (gst_segment_to_running_time (actual, GST_FORMAT_TIME, 9 * GST_SECOND),
+          (GstClockTime) 4 * GST_SECOND);
+    } else {
+      EXPECT_EQ (actual->start, 0U);
+      EXPECT_EQ (actual->base, 0U);
+      EXPECT_EQ (actual->rate, 1.0);
+    }
+    gst_event_unref (stored);
+  }
+}
+
+/**
+ * @brief Both split outputs start on the upstream timeline.
+ */
+TEST (testTensorSplit, initialTimeSegment)
+{
+  splitPadOutput out[SPLIT_TEST_MAX_PADS] = {};
+  gsize size;
+  GstHarness *h = _split_harness_new ("3:4:4", out, &size);
+  g_object_set (h->element, "tensorseg", "1:4:4,2:4:4", NULL);
+  _check_initial_pad_segments (h, size, GST_FORMAT_TIME);
+  _split_outputs_clear (out);
+  gst_harness_teardown (h);
+}
+
+/**
+ * @brief Do not apply byte offsets of the unsplit input to a split tensor.
+ */
+TEST (testTensorSplit, initialByteSegment_n)
+{
+  splitPadOutput out[SPLIT_TEST_MAX_PADS] = {};
+  gsize size;
+  GstHarness *h = _split_harness_new ("3:4:4", out, &size);
+  g_object_set (h->element, "tensorseg", "1:4:4,2:4:4", NULL);
+  _check_initial_pad_segments (h, size, GST_FORMAT_BYTES);
+  _split_outputs_clear (out);
+  gst_harness_teardown (h);
+}
+
+/**
+ * @brief Both demux outputs start on the upstream timeline.
+ */
+TEST (testTensorDemux, initialTimeSegment)
+{
+  demuxPadOutput out[DEMUX_TEST_MAX_PADS] = {};
+  gsize size;
+  GstHarness *h = _demux_harness_new (out, &size);
+  _check_initial_pad_segments (h, size, GST_FORMAT_TIME);
+  _demux_outputs_clear (out);
+  gst_harness_teardown (h);
+}
+
+/**
+ * @brief Do not apply byte offsets of a multi-tensor input to a single output.
+ */
+TEST (testTensorDemux, initialByteSegment_n)
+{
+  demuxPadOutput out[DEMUX_TEST_MAX_PADS] = {};
+  gsize size;
+  GstHarness *h = _demux_harness_new (out, &size);
+  _check_initial_pad_segments (h, size, GST_FORMAT_BYTES);
+  _demux_outputs_clear (out);
+  gst_harness_teardown (h);
+}
+
+/**
  * @brief Without tensorpick, src_n carries tensor n, described by the input.
  */
 TEST (testTensorDemux, tensorsWithoutTensorpick)

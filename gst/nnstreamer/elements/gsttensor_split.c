@@ -728,7 +728,6 @@ gst_tensor_split_chain (GstPad * pad, GstObject * parent, GstBuffer * buf)
   GList *tensorpick;
   guint num_tensors, i;
   GstFlowReturn res = GST_FLOW_OK;
-  UNUSED (pad);
 
   split = GST_TENSOR_SPLIT (parent);
 
@@ -794,11 +793,8 @@ gst_tensor_split_chain (GstPad * pad, GstObject * parent, GstBuffer * buf)
     gst_buffer_append_memory (outbuf, mem);
     ts = GST_BUFFER_TIMESTAMP (buf);
 
-    if (created) {
-      GstSegment segment;
-      gst_segment_init (&segment, GST_FORMAT_TIME);
-      gst_pad_push_event (srcpad->pad, gst_event_new_segment (&segment));
-    }
+    if (created)
+      gst_tensor_pad_push_initial_segment (pad, srcpad->pad);
 
     outbuf = gst_buffer_make_writable (outbuf);
 

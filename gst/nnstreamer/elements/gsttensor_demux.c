@@ -644,7 +644,6 @@ gst_tensor_demux_chain (GstPad * pad, GstObject * parent, GstBuffer * buf)
   GList *tensorpick, *list = NULL;
   GstTensorInfo *_info;
 
-  UNUSED (pad);
   tensor_demux = GST_TENSOR_DEMUX (parent);
 
   buf = gst_tensor_buffer_from_config (buf, &tensor_demux->tensors_config);
@@ -723,11 +722,8 @@ gst_tensor_demux_chain (GstPad * pad, GstObject * parent, GstBuffer * buf)
 
     ts = GST_BUFFER_TIMESTAMP (buf);
 
-    if (created) {
-      GstSegment segment;
-      gst_segment_init (&segment, GST_FORMAT_TIME);
-      gst_pad_push_event (srcpad->pad, gst_event_new_segment (&segment));
-    }
+    if (created)
+      gst_tensor_pad_push_initial_segment (pad, srcpad->pad);
 
     outbuf = gst_buffer_make_writable (outbuf);
 
