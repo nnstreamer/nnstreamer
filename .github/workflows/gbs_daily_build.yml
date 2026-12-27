@@ -1,0 +1,73 @@
+name: Reusable daily GBS build
+
+# Called once per architecture by daily_gbs_*.yml: a status badge covers a
+# whole workflow, so each architecture needs a workflow of its own.
+on:
+  workflow_call:
+    inputs:
+      arch:
+        required: true
+        type: string
+      gbs_build_option:
+        required: true
+        type: string
+
+jobs:
+  gbs_build:
+    name: GBS build and test (${{ inputs.arch }})
+    runs-on: ubuntu-24.04
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: prepare deb sources for GBS
+      run: echo "deb [trusted=yes] http://download.tizen.org/tools/latest-release/Ubuntu_24.04/ /" | sudo tee /etc/apt/sources.list.d/tizen.list
+
+    - name: install GBS
+      run: sudo apt-get update && sudo apt-get install -y gbs
+
+    - name: configure GBS
+      run: cp .github/workflows/tizen.gbs.conf ~/.gbs.conf
+
+    - name: get date
+      id: get-date
+      run: |
+        echo "date=$(date +'%Y-%m-%d')" >> $GITHUB_OUTPUT
+
+    - name: build and tests on GBS
+      run: gbs build ${{ inputs.gbs_build_option }} --define "_skip_debug_rpm 1" -A ${{ inputs.arch }}
+
+    # gbs_build.yml restores this cache for pull requests.
+    - name: save gbs cache
+      uses: actions/cache/save@v4
+      if: always() && github.ref == 'refs/heads/main'
+      with:
+        path: ~/GBS-ROOT/local/cache
+        key: gbs-cache-${{ inputs.arch }}-${{ steps.get-date.outputs.date }}
+
+    # publish_coverage.yml publishes it, so that a publishing failure does not
+    # turn this workflow red.
+    - name: hand over the test coverage result
+      if: contains(inputs.gbs_build_option, 'testcoverage 1')
+      uses: actions/upload-artifact@v4
+      with:
+        name: coverage-rpm
+        path: ~/GBS-ROOT/local/repos/tizen/${{ inputs.arch }}/RPMS/*-coverage*.rpm
+        retention-days: 7
+
+    - name: Release daily build result to release.nnstreamer.com
+      uses: ./.github/actions/s3_upload
+      with:
+        source: ~/GBS-ROOT/local/repos/tizen/${{ inputs.arch }}/RPMS/
+        dest: RPMS/
+        s3_id: ${{ secrets.AWS_S3_ACCESS_KEY_ID }}
+        s3_key: ${{ secrets.AWS_S3_SECRET_ACCESS_KEY }}
+        s3_option: --recursive
+
+    - name: Release daily build log to release.nnstreamer.com
+      uses: ./.github/actions/s3_upload
+      with:
+        source: ~/GBS-ROOT/local/repos/tizen/${{ inputs.arch }}/logs/*/*/log.txt
+        dest: logs/nnstreamer_tizen_gbs_${{ inputs.arch }}_log.txt
+        s3_id: ${{ secrets.AWS_S3_ACCESS_KEY_ID }}
+        s3_key: ${{ secrets.AWS_S3_SECRET_ACCESS_KEY }}

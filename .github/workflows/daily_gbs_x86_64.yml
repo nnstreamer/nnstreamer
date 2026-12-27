@@ -1,0 +1,18 @@
+# publish_coverage.yml follows this workflow by its name.
+name: Daily GBS x86_64
+
+on:
+  schedule:
+    # 05:00 AM (KST) Mon-Fri
+    - cron: "00 20 * * 0-4"
+
+  # Allow manually triggering the workflow
+  workflow_dispatch:
+
+jobs:
+  daily:
+    uses: ./.github/workflows/gbs_daily_build.yml
+    with:
+      arch: x86_64
+      gbs_build_option: '--define "unit_test 1" --define "testcoverage 1"'
+    secrets: inherit
