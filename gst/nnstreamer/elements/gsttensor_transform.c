@@ -1351,13 +1351,15 @@ gst_tensor_transform_dimchg (GstTensorTransform * filter,
     GstTensorInfo * in_info, GstTensorInfo * out_info,
     const uint8_t * inptr, uint8_t * outptr)
 {
-  uint32_t *fromDim = in_info->dimension;
-  uint32_t *toDim = out_info->dimension;
-  unsigned int from = filter->data_dimchg.from;
-  unsigned int to = filter->data_dimchg.to;
-  unsigned int i, j, k;
-  unsigned int loopLimit = 1;
-  gsize loopBlockSize, copyblocksize, copyblocklimit;
+  const uint32_t *dim = in_info->dimension;
+  const guint from = filter->data_dimchg.from;
+  const guint to = filter->data_dimchg.to;
+  const guint first = MIN (from, to);
+  const guint last = MAX (from, to);
+  const guint split = from < to ? from + 1 : from;
+  gsize block_size = gst_tensor_get_element_size (in_info->type);
+  gsize inner = 1, outer = 1, batches = 1;
+  gsize i, j, k;
 
   if (from == to) {
     /** Useless memcpy. Do not call this or @todo do "IP" operation */
@@ -1367,67 +1369,35 @@ gst_tensor_transform_dimchg (GstTensorTransform * filter,
     return GST_FLOW_OK;
   }
 
-  g_assert (from < NNS_TENSOR_RANK_LIMIT);
-  g_assert (to < NNS_TENSOR_RANK_LIMIT);
-  g_assert (fromDim[from] == toDim[to]);
+  g_assert (last < NNS_TENSOR_RANK_LIMIT);
+  g_assert (dim[from] == out_info->dimension[to]);
 
-  loopBlockSize = copyblocksize = gst_tensor_get_element_size (in_info->type);
-  copyblocklimit = 1;
+  if (dim[last] == 0) {
+    GST_ERROR_OBJECT (filter, "Cannot move dimension %u to %u: "
+        "dimension %u is missing.", from, to, last);
+    return GST_FLOW_ERROR;
+  }
 
-  if (from < to) {
-    /**
-     * Smaller-loop-ed a to larger-loop-ed b
-     * E.g., [N][H][W][c] (c:W:H:N) --> [N][c][H][W] (W:H:c:N)
-     *
-     * @todo CRITICAL-TODO: Optimize the performance!
-     */
-    for (i = NNS_TENSOR_RANK_LIMIT - 1; i > to; i--) {
-      if (toDim[i] == 0)
-        continue;
-      loopLimit *= toDim[i];
-    }
+  /* Swap two adjacent axis groups, copying the lower axes as one block. */
+  /* The moved axis is the inner group for 0:2 and the outer for 2:0. */
+  /* Each combination of higher axes is an independent batch. */
+  for (i = 0; i < first; i++)
+    block_size *= dim[i];
+  for (; i < split; i++)
+    inner *= dim[i];
+  for (; i <= last; i++)
+    outer *= dim[i];
+  for (; i < NNS_TENSOR_RANK_LIMIT && dim[i] != 0; i++)
+    batches *= dim[i];
 
-    for (i = 0; i < to; i++) {
-      if (toDim[i] == 0)
-        break;
-      loopBlockSize *= toDim[i];
-    }
-
-    for (i = 0; i < from; i++) {
-      if (fromDim[i] == 0)
-        break;
-      copyblocksize *= fromDim[i];
-    }
-    /* the dims below 'from' are already counted in copyblocksize */
-    for (i = from; i < to; i++) {
-      if (toDim[i] == 0)
-        break;
-      copyblocklimit *= toDim[i];
-    }
-
-    for (i = 0; i < loopLimit; i++) {
-      /* [i1][i2][...][iN][b][...] i = i1 x i2 x ... x iN */
-      uint8_t *destptr = outptr + loopBlockSize * toDim[to] * i;
-      const uint8_t *srcptr = inptr + loopBlockSize * toDim[to] * i;
-
-      for (j = 0; j < toDim[to]; j++) {
-        uint8_t *j_destptr = destptr + loopBlockSize * j;
-        for (k = 0; k < copyblocklimit; k++) {
-          nns_memcpy (j_destptr + copyblocksize * k,
-              srcptr + k * copyblocksize * toDim[to] + j * copyblocksize,
-              copyblocksize);
-        }
+  for (i = 0; i < batches; i++) {
+    for (j = 0; j < inner; j++) {
+      for (k = 0; k < outer; k++) {
+        nns_memcpy (outptr, inptr + (k * inner + j) * block_size, block_size);
+        outptr += block_size;
       }
     }
-  } else {
-    /**
-     * Larger-loop-ed a to smaller-loop-ed b
-     * E.g., [N][c][H][W] (W:H:c:N) --> [N][H][W][c] (c:W:H:N)
-     * @todo NYI
-     */
-    ml_loge
-        ("tensor-transform/dimchg operation is not permitted if from >= to.\n");
-    return GST_FLOW_ERROR;
+    inptr += inner * outer * block_size;
   }
 
   return GST_FLOW_OK;
