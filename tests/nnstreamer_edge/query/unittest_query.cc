@@ -934,7 +934,7 @@ _make_serversrc_pipeline (const gchar *caps, guint port, guint *count)
 
   pipeline = g_strdup_printf (
       "tensor_query_serversrc host=127.0.0.1 port=%u ! capsfilter name=cf caps=\"%s\" ! "
-      "tee name=t t. ! queue ! tensor_query_serversink async=false "
+      "tee name=t t. ! queue ! tensor_query_serversink name=ssink async=false "
       "t. ! queue ! fakesink name=sinkx signal-handoffs=true sync=false async=false",
       port, caps);
   gstpipe = gst_parse_launch (pipeline, nullptr);
@@ -2988,6 +2988,208 @@ TEST (tensorQuery, serverSrcDropsQueuedRequestsOnRestart_n)
   _drop_counter_stop (&counter);
   g_array_free (log.ids, TRUE);
   g_mutex_clear (&log.lock);
+}
+
+/** The number of requests a client leaves unanswered. */
+#define UNANSWERED_REQUESTS 100U
+
+/**
+ * @brief Holds the buffers of a server pipeline, then lets them pass one by one.
+ */
+typedef struct {
+  gint open; /**< set to 1 to let the buffers pass */
+  guint held; /**< the number of buffers that reached the gate */
+  DropLog log; /**< the messages logged so far */
+} AnswerGate;
+
+/**
+ * @brief Pad probe callback that holds a buffer until the gate opens. Until the serversink reports
+ * a dropped answer, the buffers pass slowly so that the server notices in between that the client left.
+ */
+static GstPadProbeReturn
+_hold_buffer (GstPad *pad, GstPadProbeInfo *info, gpointer user_data)
+{
+  AnswerGate *gate = (AnswerGate *) user_data;
+  guint waited;
+
+  g_atomic_int_inc ((gint *) &gate->held);
+  for (waited = 0; waited < 20000 && !g_atomic_int_get (&gate->open); waited++)
+    g_usleep (1000);
+
+  if (g_atomic_int_get (&gate->log.dropped) == 0)
+    g_usleep (10000);
+
+  return GST_PAD_PROBE_OK;
+}
+
+/**
+ * @brief The state of the server when tensor_query_serversink gets the answers to a client that left.
+ */
+typedef enum {
+  SERVER_NO_CLIENT, /**< no client is connected */
+  SERVER_OTHER_CLIENT, /**< another client is connected */
+  SERVER_RESTARTED, /**< the server was paused and restarted after it got the request */
+} ServerState;
+
+/**
+ * @brief Client A leaves before tensor_query_serversink answers any of its requests, and client B sends one.
+ * @param when The state of the server when it answers client A. For SERVER_RESTARTED the serversrc holds
+ * the request itself, since its streaming thread ends if it is idle in the pause.
+ * @param[out] answered The number of answers client B received.
+ * @return The number of errors the server pipeline posted.
+ */
+static guint
+_serve_after_client_left (ServerState when, guint *answered)
+{
+  const gboolean restart = (when == SERVER_RESTARTED);
+  const gsize sizes[] = { 4 };
+  AnswerGate gate = {};
+  RawPeer peer = {};
+  GstElement *gstpipe, *element;
+  GstPad *pad;
+  nns_edge_data_h data[UNANSWERED_REQUESTS];
+  nns_edge_h client_h;
+  gulong probe_id;
+  const guint num = restart ? 1U : UNANSWERED_REQUESTS;
+  guint i, handler, waited, errors, count = 0, port = get_available_port ();
+
+  *answered = 0;
+  gstpipe = _make_serversrc_pipeline (QUERY_TEST_CAPS, port, &count);
+  EXPECT_NE (gstpipe, nullptr);
+  if (!gstpipe)
+    return 0;
+
+  g_mutex_init (&peer.lock);
+  handler = g_log_set_handler (
+      NULL, (GLogLevelFlags) (G_LOG_LEVEL_WARNING), _count_drop_log, &gate.log);
+
+  element = gst_bin_get_by_name (GST_BIN (gstpipe), restart ? "cf" : "ssink");
+  pad = gst_element_get_static_pad (element, restart ? "src" : "sink");
+  gst_object_unref (element);
+  probe_id = gst_pad_add_probe (pad, GST_PAD_PROBE_TYPE_BUFFER, _hold_buffer, &gate, nullptr);
+
+  EXPECT_EQ (setPipelineStateSync (gstpipe, GST_STATE_PLAYING, UNITTEST_STATECHANGE_TIMEOUT), 0);
+
+  for (i = 0; i < num; i++)
+    data[i] = _make_edge_data (sizes, 1);
+  client_h = _raw_client_send (port, data, num);
+  EXPECT_TRUE (wait_pipeline_process_buffers (restart ? &gate.held : &count, num, 10000));
+  nns_edge_release_handle (client_h);
+
+  if (restart) {
+    EXPECT_EQ (setPipelineStateSync (gstpipe, GST_STATE_PAUSED, UNITTEST_STATECHANGE_TIMEOUT), 0);
+    EXPECT_TRUE (_wait_port_free (port, 5000));
+    EXPECT_EQ (setPipelineStateSync (gstpipe, GST_STATE_PLAYING, UNITTEST_STATECHANGE_TIMEOUT), 0);
+  }
+
+  data[0] = _make_edge_data (sizes, 1);
+  if (when == SERVER_OTHER_CLIENT) {
+    client_h = _raw_client_send (port, data, 1, &peer);
+    EXPECT_TRUE (wait_pipeline_process_buffers (&count, num + 1U, 10000));
+    g_atomic_int_set (&gate.open, 1);
+  } else {
+    g_atomic_int_set (&gate.open, 1);
+    for (waited = 0; waited < 3000 && g_atomic_int_get (&gate.log.dropped) == 0; waited += 10)
+      g_usleep (10000);
+    /* the element logs reach a GLib log handler unless the platform has a log of its own */
+#if !defined(__TIZEN__) && !defined(__ANDROID__)
+    EXPECT_GT (g_atomic_int_get (&gate.log.dropped), 0);
+#endif
+    client_h = _raw_client_send (port, data, 1, &peer);
+  }
+
+  if (_wait_requests (&peer, 1U, 5000U))
+    *answered = 1U;
+  errors = _pop_bus_errors (gstpipe, nullptr);
+
+  nns_edge_release_handle (client_h);
+  EXPECT_EQ (setPipelineStateSync (gstpipe, GST_STATE_NULL, UNITTEST_STATECHANGE_TIMEOUT), 0);
+  g_log_remove_handler (NULL, handler);
+  gst_pad_remove_probe (pad, probe_id);
+  gst_object_unref (pad);
+  gst_object_unref (gstpipe);
+  g_free (peer.client_id);
+  g_mutex_clear (&peer.lock);
+
+  return errors;
+}
+
+/**
+ * @brief A client that leaves before it is answered does not stop the server; the next client is answered.
+ */
+TEST (tensorQuery, serverSinkServesOtherClientsAfterClientLeft)
+{
+  guint answered = 0;
+
+  EXPECT_EQ (_serve_after_client_left (SERVER_NO_CLIENT, &answered), 0U);
+  EXPECT_EQ (answered, 1U);
+}
+
+/**
+ * @brief The unanswered requests of a client that left do not keep another connected client from its answer.
+ */
+TEST (tensorQuery, serverSinkServesConnectedClientAfterOtherLeft)
+{
+  guint answered = 0;
+
+  EXPECT_EQ (_serve_after_client_left (SERVER_OTHER_CLIENT, &answered), 0U);
+  EXPECT_EQ (answered, 1U);
+}
+
+/**
+ * @brief An answer to a request from before a restart does not stop the restarted server; the next client is answered.
+ */
+TEST (tensorQuery, serverSinkServesClientsAfterRestartWithOldRequest)
+{
+  guint answered = 0;
+
+  EXPECT_EQ (_serve_after_client_left (SERVER_RESTARTED, &answered), 0U);
+  EXPECT_EQ (answered, 1U);
+}
+
+/**
+ * @brief tensor_query_serversink fails if no tensor_query_serversrc started the server of its id.
+ */
+TEST (tensorQuery, serverSinkWithoutServerSrc_n)
+{
+  const gsize sizes[] = { 4 };
+  gchar *pipeline;
+  GstElement *gstpipe;
+  GstMessage *msg;
+  GstBus *bus;
+  gchar *debug = nullptr;
+  nns_edge_data_h data;
+  nns_edge_h client_h;
+  guint port = get_available_port ();
+
+  /* Only the unpaired serversink is on the thread of the serversrc, which posts the error of the first request. */
+  pipeline = g_strdup_printf ("tensor_query_serversrc name=srcx id=1 host=127.0.0.1 port=%u ! capsfilter caps=\"%s\" ! "
+                              "tee name=t t. ! queue ! tensor_query_serversink id=1 async=false "
+                              "t. ! tensor_query_serversink id=2 async=false",
+      port, QUERY_TEST_CAPS);
+  gstpipe = gst_parse_launch (pipeline, nullptr);
+  g_free (pipeline);
+  ASSERT_NE (gstpipe, nullptr);
+
+  EXPECT_EQ (setPipelineStateSync (gstpipe, GST_STATE_PLAYING, UNITTEST_STATECHANGE_TIMEOUT), 0);
+  data = _make_edge_data (sizes, 1);
+  client_h = _raw_client_send (port, &data, 1);
+
+  bus = gst_element_get_bus (gstpipe);
+  msg = gst_bus_timed_pop_filtered (bus, 5 * GST_SECOND, GST_MESSAGE_ERROR);
+  gst_object_unref (bus);
+  EXPECT_NE (msg, nullptr);
+  if (msg) {
+    EXPECT_STREQ (GST_MESSAGE_SRC_NAME (msg), "srcx");
+    gst_message_parse_error (msg, nullptr, &debug);
+    EXPECT_NE (g_strstr_len (debug, -1, "reason error (-5)"), nullptr);
+    g_free (debug);
+    gst_message_unref (msg);
+  }
+
+  nns_edge_release_handle (client_h);
+  EXPECT_EQ (setPipelineStateSync (gstpipe, GST_STATE_NULL, UNITTEST_STATECHANGE_TIMEOUT), 0);
+  gst_object_unref (gstpipe);
 }
 
 /**
