@@ -1452,6 +1452,8 @@ TFLiteCore::reloadModel (const char *_model_path)
   g_mutex_lock (&interpreter_lock);
   interpreter->getExtDelegate (&_ext_delegate_path, &_ext_delegate_kv);
   interpreter_sub->setExtDelegate (_ext_delegate_path, _ext_delegate_kv);
+  interpreter_sub->qnn_backend_type = interpreter->qnn_backend_type;
+  interpreter_sub->qnn_performance_mode = interpreter->qnn_performance_mode;
   /* a filter sharing the interpreter may replace these strings while it holds the interpreter */
   interpreter->lock ();
   interpreter->getCustomOp (&_custom_op_lib_path, &_custom_op_registerer);
