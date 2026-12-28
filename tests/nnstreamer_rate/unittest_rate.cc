@@ -10,6 +10,7 @@
 #include <gtest/gtest.h>
 #include <errno.h>
 #include <glib.h>
+#include <gst/check/gstharness.h>
 #include <unittest_util.h>
 
 #include <nnstreamer_plugin_api.h>
@@ -532,6 +533,86 @@ TEST_F (NNSRateTest, throttling)
   g_free (target_framerate);
   g_free (framework);
   g_free (model_file);
+}
+
+/**
+ * @brief Push one identifiable input on a 100 ms grid.
+ */
+static void
+_push_timed_sample (GstHarness *h, guint8 value, GstClockTime pts)
+{
+  GstBuffer *buf = gst_harness_create_buffer (h, 1);
+  ASSERT_NE (buf, nullptr);
+  gst_buffer_fill (buf, 0, &value, 1);
+  GST_BUFFER_PTS (buf) = pts;
+  GST_BUFFER_DURATION (buf) = 100 * GST_MSECOND;
+  ASSERT_EQ (gst_harness_push (h, buf), GST_FLOW_OK);
+}
+
+/**
+ * @brief Check both the timestamp and which input supplied the output.
+ */
+static void
+_check_timed_sample (GstHarness *h, guint8 expected, GstClockTime pts)
+{
+  GstBuffer *buf = gst_harness_try_pull (h);
+  ASSERT_NE (buf, nullptr);
+  guint8 value = 0;
+  EXPECT_EQ (gst_buffer_extract (buf, 0, &value, 1), 1U);
+  EXPECT_EQ (value, expected);
+  EXPECT_EQ (GST_BUFFER_PTS (buf), pts);
+  EXPECT_FALSE (GST_BUFFER_FLAG_IS_SET (buf, GST_BUFFER_FLAG_GAP));
+  gst_buffer_unref (buf);
+}
+
+/**
+ * @brief A buffer without PTS cannot borrow the end of the previous segment.
+ */
+TEST (nnstreamerRate, noStaleTimestampAfterSegment_n)
+{
+  GstHarness *h = gst_harness_new (NNS_TENSOR_RATE_NAME);
+  ASSERT_NE (h, nullptr);
+  g_object_set (h->element, "framerate", "10/1", "throttle", FALSE, NULL);
+  gst_harness_set_src_caps_str (h,
+      "other/tensor,type=(string)uint8,dimension=(string)1:1:1:1,framerate=(fraction)5/1");
+
+  _push_timed_sample (h, 1, 5 * GST_SECOND);
+  GstSegment segment;
+  gst_segment_init (&segment, GST_FORMAT_TIME);
+  segment.base = 6 * GST_SECOND;
+  ASSERT_TRUE (gst_harness_push_event (h, gst_event_new_segment (&segment)));
+  _check_timed_sample (h, 1, 5 * GST_SECOND);
+
+  _push_timed_sample (h, 2, GST_CLOCK_TIME_NONE);
+  _push_timed_sample (h, 3, 0);
+  _push_timed_sample (h, 4, 100 * GST_MSECOND);
+  _check_timed_sample (h, 3, 0);
+  EXPECT_EQ (gst_harness_buffers_in_queue (h), 0U);
+  gst_harness_teardown (h);
+}
+
+/**
+ * @brief Reject a late input without moving the next inferred PTS backwards.
+ */
+TEST (nnstreamerRate, noStaleTimestampAfterDrop_n)
+{
+  GstHarness *h = gst_harness_new (NNS_TENSOR_RATE_NAME);
+  ASSERT_NE (h, nullptr);
+  g_object_set (h->element, "framerate", "10/1", "throttle", FALSE, NULL);
+  gst_harness_set_src_caps_str (h,
+      "other/tensor,type=(string)uint8,dimension=(string)1:1:1:1,framerate=(fraction)5/1");
+
+  _push_timed_sample (h, 1, GST_SECOND);
+  _push_timed_sample (h, 2, 500 * GST_MSECOND);
+  _push_timed_sample (h, 3, GST_CLOCK_TIME_NONE);
+  _push_timed_sample (h, 4, 1200 * GST_MSECOND);
+  _check_timed_sample (h, 1, GST_SECOND);
+  _check_timed_sample (h, 3, 1100 * GST_MSECOND);
+  guint64 dropped = 0;
+  g_object_get (h->element, "drop", &dropped, NULL);
+  EXPECT_EQ (dropped, 1U);
+  EXPECT_EQ (gst_harness_buffers_in_queue (h), 0U);
+  gst_harness_teardown (h);
 }
 
 /**
