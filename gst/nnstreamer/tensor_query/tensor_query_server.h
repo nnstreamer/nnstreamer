@@ -46,6 +46,7 @@ typedef struct
   guint id;
   gboolean configured;
   gboolean removed;
+  gboolean started; /**< the edge handle of this server has been started, it stays set after a stop */
   gint refcount;
   GMutex lock;
   GCond cond;
@@ -76,6 +77,7 @@ gboolean gst_tensor_query_server_wait_sink (const guint id);
 
 /**
  * @brief Send buffer to connected edge device.
+ * @return FALSE if it cannot be sent. An answer dropped because its client left is not a failure.
  */
 gboolean gst_tensor_query_server_send_buffer (const guint id, GstBuffer *buffer);
 

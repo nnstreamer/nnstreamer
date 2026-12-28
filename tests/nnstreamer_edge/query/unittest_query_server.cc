@@ -52,6 +52,7 @@ static thread_local bool arm_wake; /**< replace the wait on this thread with con
 static thread_local bool arm_lock; /**< hook g_mutex_lock of the watched data on this thread */
 static thread_local bool fail_alloc; /**< fail the next server data allocation on this thread */
 static thread_local bool is_user; /**< this thread is the watched data user */
+static thread_local int fail_send; /**< the error the next nns_edge_send on this thread returns */
 
 /**
  * @brief Look up the next definition of an interposed symbol.
@@ -221,7 +222,8 @@ nns_edge_data_create (nns_edge_data_h *data_h)
 }
 
 /**
- * @brief Interposed nns_edge_send: records the edge handle the user sends with.
+ * @brief Interposed nns_edge_send: records the edge handle the user sends with,
+ *        or fails without sending.
  */
 extern "C" int
 nns_edge_send (nns_edge_h edge_h, nns_edge_data_h data_h)
@@ -233,6 +235,13 @@ nns_edge_send (nns_edge_h edge_h, nns_edge_data_h data_h)
   if (is_user) {
     hook.sent_handle = edge_h;
     hook.sent = true;
+  }
+
+  if (fail_send != NNS_EDGE_ERROR_NONE) {
+    int ret = fail_send;
+
+    fail_send = NNS_EDGE_ERROR_NONE;
+    return ret;
   }
 
   return func (edge_h, data_h);
@@ -565,6 +574,65 @@ TEST (tensorQueryServer, removeDuringSendBuffer_n)
 
   gst_buffer_unref (buffer);
   _reset_hook (0);
+}
+
+/**
+ * @brief The answer is dropped, without a failure, while the server that has
+ *        been started has no client; a handle that is not started again yet
+ *        after a stop is no exception.
+ */
+TEST (tensorQueryServer, sendBufferNoClient)
+{
+  const guint id = 5110U;
+  GstTensorQueryEdgeInfo info = {};
+  GstBuffer *buffer = gst_buffer_new_allocate (NULL, 4, NULL);
+
+  gst_buffer_add_meta_query (buffer);
+  info.host = (gchar *) "127.0.0.1";
+  info.cb = [] (nns_edge_event_h, void *) -> int { return NNS_EDGE_ERROR_NONE; };
+
+  ASSERT_TRUE (_add_watched (id));
+  EXPECT_TRUE (gst_tensor_query_server_prepare (id, NNS_EDGE_CONNECT_TYPE_TCP, &info));
+  EXPECT_TRUE (gst_tensor_query_server_send_buffer (id, buffer));
+
+  gst_tensor_query_server_release_edge_handle (id);
+  EXPECT_TRUE (gst_tensor_query_server_prepare (id, NNS_EDGE_CONNECT_TYPE_TCP, NULL));
+  EXPECT_TRUE (gst_tensor_query_server_send_buffer (id, buffer));
+
+  gst_tensor_query_server_remove_data (id);
+  EXPECT_EQ (hook.watched.load (), nullptr);
+  gst_buffer_unref (buffer);
+}
+
+/**
+ * @brief A failure other than a client that left is reported: the server is not
+ *        started, nnstreamer-edge returns another error, or the handle is released.
+ */
+TEST (tensorQueryServer, sendBufferFailure_n)
+{
+  const guint id = 5111U;
+  GstTensorQueryEdgeInfo info = {};
+  GstBuffer *buffer = gst_buffer_new_allocate (NULL, 4, NULL);
+
+  gst_buffer_add_meta_query (buffer);
+  info.host = (gchar *) "127.0.0.1";
+  info.cb = [] (nns_edge_event_h, void *) -> int { return NNS_EDGE_ERROR_NONE; };
+
+  ASSERT_TRUE (_add_watched (id));
+  EXPECT_TRUE (gst_tensor_query_server_prepare (id, NNS_EDGE_CONNECT_TYPE_TCP, NULL));
+  EXPECT_FALSE (gst_tensor_query_server_send_buffer (id, buffer));
+
+  EXPECT_TRUE (gst_tensor_query_server_prepare (id, NNS_EDGE_CONNECT_TYPE_TCP, &info));
+  fail_send = NNS_EDGE_ERROR_OUT_OF_MEMORY;
+  EXPECT_FALSE (gst_tensor_query_server_send_buffer (id, buffer));
+  EXPECT_EQ (fail_send, NNS_EDGE_ERROR_NONE);
+
+  gst_tensor_query_server_release_edge_handle (id);
+  EXPECT_FALSE (gst_tensor_query_server_send_buffer (id, buffer));
+
+  gst_tensor_query_server_remove_data (id);
+  EXPECT_EQ (hook.watched.load (), nullptr);
+  gst_buffer_unref (buffer);
 }
 
 /**

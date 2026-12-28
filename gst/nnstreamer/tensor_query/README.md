@@ -24,12 +24,13 @@ Therefore, there is no need for cloud server by running AI on a local network.
 - The capability of tensor_query_serversrc is ```ANY```.
 - If the negotiated caps describe tensors, a request that does not carry them is dropped with a log instead of being pushed, and the server keeps serving the other clients. The client that sent it gets no answer to that request.
 - `max-buffers` bounds the requests received from clients but not yet pushed. If clients send faster than the server pipeline processes, the oldest request is dropped and its client gets no answer. It is 0 (no limit) by default. Set it if the peer is not trusted: without a limit, a peer that keeps sending can exhaust the memory. A tensor_query_client counts a request as pending until its answer arrives, so a client with `max-request` stops sending once more than `max-request` of its requests are dropped. Keep `max-buffers` at least the sum of (`max-request` + 1) over the clients served, so that it only drops requests beyond what the clients are allowed to have pending. This does not hold for clients with `max-request=0`, which have no limit on pending requests.
-- When the server stops (PLAYING to PAUSED), the requests not yet pushed are dropped: their clients are disconnected and could not get the answers. This does not cover the requests already pushed downstream: if one of them reaches tensor_query_serversink after the restart, the serversink cannot send its answer and fails with an error.
+- When the server stops (PLAYING to PAUSED), the requests not yet pushed are dropped: their clients are disconnected and could not get the answers. If a request already pushed downstream reaches tensor_query_serversink after the restart, its answer is dropped.
 
 ### tensor_query_serversink
 - Used for heavyweight device.
 - Send the results processed by the server to the clients.
 - The capability of tensor_query_serversink is ```ANY```.
+- If a client leaves before it gets its answer, the answer is dropped with a log and the server keeps serving the other clients. An answer that cannot be sent for another reason, e.g., no tensor_query_serversrc with the same `id` has started the server, stops the pipeline with an error.
 
 ## Usage Example
 ### echo server

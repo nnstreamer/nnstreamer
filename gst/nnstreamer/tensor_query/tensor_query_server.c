@@ -181,6 +181,7 @@ gst_tensor_query_server_prepare (const guint id,
           ("Failed to start NNStreamer-edge. Please check server IP and port.");
       goto done;
     }
+    data->started = TRUE;
   }
 
   prepared = TRUE;
@@ -192,7 +193,8 @@ done:
 }
 
 /**
- * @brief Send buffer to connected edge device.
+ * @brief Send buffer to connected edge device. If no client is connected to the
+ *        started server, the client of this buffer left and the buffer is dropped.
  */
 gboolean
 gst_tensor_query_server_send_buffer (const guint id, GstBuffer * buffer)
@@ -205,7 +207,7 @@ gst_tensor_query_server_send_buffer (const guint id, GstBuffer * buffer)
   GstMemory *mem[NNS_TENSOR_SIZE_LIMIT];
   GstMapInfo map[NNS_TENSOR_SIZE_LIMIT];
   gchar *val;
-  gboolean sent = FALSE;
+  gboolean no_client, sent = FALSE;
 
   data = gst_tensor_query_server_get_handle (id);
 
@@ -248,9 +250,14 @@ gst_tensor_query_server_send_buffer (const guint id, GstBuffer * buffer)
 
   g_mutex_lock (&data->lock);
   ret = nns_edge_send (data->edge_h, data_h);
+  /* nnstreamer-edge returns the same error for a handle that is not started. */
+  no_client = (ret == NNS_EDGE_ERROR_IO && data->started);
   g_mutex_unlock (&data->lock);
 
-  if (ret != NNS_EDGE_ERROR_NONE) {
+  if (no_client) {
+    nns_logw ("Dropped the answer to client %lld, it is not connected anymore.",
+        (long long) meta_query->client_id);
+  } else if (ret != NNS_EDGE_ERROR_NONE) {
     nns_loge ("Failed to send edge data handle in query server.");
     goto done;
   }
