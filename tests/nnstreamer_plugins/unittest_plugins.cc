@@ -927,6 +927,109 @@ TEST (testTensorTransform, transposeProperties3_n)
 }
 
 /**
+ * @brief Compare the integer samples from a clamp transform without casting
+ *        the expected values to floating point.
+ */
+template <typename T, size_t N>
+static void
+checkClamp64 (tensor_type type, const gchar *option, const T (&input)[N],
+    const T (&expected)[N])
+{
+  GstHarness *h = gst_harness_new ("tensor_transform");
+  GstTensorsConfig config;
+  GstBuffer *in, *out;
+  T actual[N] = {};
+
+  ASSERT_NE (h, nullptr);
+  g_object_set (h->element, "mode", GTT_CLAMP, "option", option, NULL);
+
+  gst_tensors_config_init (&config);
+  config.info.num_tensors = 1;
+  config.info.info[0].type = type;
+  config.info.info[0].dimension[0] = N;
+  config.rate_n = 0;
+  config.rate_d = 1;
+  gst_harness_set_src_caps (h, gst_tensors_caps_from_config (&config));
+  gst_tensors_config_free (&config);
+
+  in = gst_harness_create_buffer (h, sizeof (input));
+  ASSERT_EQ (gst_buffer_fill (in, 0, input, sizeof (input)), sizeof (input));
+  EXPECT_EQ (gst_harness_push (h, in), GST_FLOW_OK);
+  out = gst_harness_try_pull (h);
+  EXPECT_NE (out, nullptr);
+  if (out) {
+    EXPECT_EQ (gst_buffer_get_size (out), sizeof (actual));
+    EXPECT_EQ (gst_buffer_extract (out, 0, actual, sizeof (actual)), sizeof (actual));
+    for (size_t i = 0; i < N; i++)
+      EXPECT_EQ (actual[i], expected[i]) << "sample " << i;
+    gst_buffer_unref (out);
+  }
+  gst_harness_teardown (h);
+}
+
+/**
+ * @brief Keep in-range signed values beyond the precision of a double.
+ */
+TEST (testTensorTransform, clampInt64)
+{
+  const gint64 odd = (G_GINT64_CONSTANT (1) << 53) + 1;
+  const gint64 input[] = { G_MININT64, -odd, 0, odd, G_MAXINT64 };
+
+  checkClamp64 (_NNS_INT64, "-1e19:1e19", input, input);
+}
+
+/**
+ * @brief Keep unsigned values all the way up to the type limit.
+ */
+TEST (testTensorTransform, clampUint64)
+{
+  const guint64 odd = (G_GUINT64_CONSTANT (1) << 63) + 1;
+  const guint64 input[] = { 0, odd, G_MAXUINT64 };
+
+  checkClamp64 (_NNS_UINT64, "0:2e19", input, input);
+}
+
+/**
+ * @brief Clip signed values one unit outside each bound, not their neighbors.
+ */
+TEST (testTensorTransform, clampInt64Outside_n)
+{
+  const gint64 limit = G_GINT64_CONSTANT (1) << 54;
+  const gint64 input[] = { -limit - 1, -limit + 1, limit - 1, limit + 1 };
+  const gint64 expected[] = { -limit, -limit + 1, limit - 1, limit };
+
+  checkClamp64 (_NNS_INT64, "-18014398509481984:18014398509481984", input, expected);
+}
+
+/**
+ * @brief Clamp unsigned values at a fractional lower and a large upper bound.
+ */
+TEST (testTensorTransform, clampUint64Outside_n)
+{
+  const guint64 limit = G_GUINT64_CONSTANT (1) << 63;
+  const guint64 input[] = { 0, limit - 1, limit + 1, G_MAXUINT64 };
+  const guint64 expected[] = { 2, limit - 1, limit, limit };
+
+  checkClamp64 (_NNS_UINT64, "2.5:9223372036854775808", input, expected);
+}
+
+/**
+ * @brief Saturate intervals that lie entirely beyond the sample range.
+ */
+TEST (testTensorTransform, clamp64UnrepresentableBounds_n)
+{
+  const gint64 input[] = { -1, 1 };
+  const gint64 low[] = { G_MININT64, G_MININT64 };
+  const gint64 high[] = { G_MAXINT64, G_MAXINT64 };
+  const guint64 positive[] = { 1, G_MAXUINT64 };
+  const guint64 zero[] = { 0, 0 };
+
+  checkClamp64 (_NNS_INT64, "-2e19:-1e19", input, low);
+  checkClamp64 (_NNS_INT64, "1e19:2e19", input, high);
+  checkClamp64 (_NNS_UINT64, "-20:-10", positive, zero);
+}
+
+/**
  * @brief Test for invalid properties of tensor_transform
  */
 TEST (testTensorTransform, clmapProperties0_n)
