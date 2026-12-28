@@ -38,19 +38,19 @@ static const gint aggr_concat[AGGR_NUM_ELEMENTS]
         2113, 2114, 2115, 2116, 2117, 2118, 2119, 2120, 2121, 2122, 2123, 2124 };
 
 /**
- * @brief Create the caps of a single int32 tensor with the given dimension.
+ * @brief Create the caps of a single tensor with the given dimension, frames per second and type.
  */
 static GstCaps *
-_aggr_caps_new (const gchar *dim)
+_aggr_caps_new (const gchar *dim, gint fps = 0, tensor_type type = _NNS_INT32)
 {
   GstCaps *caps;
   GstTensorsConfig config;
 
   gst_tensors_config_init (&config);
   config.info.num_tensors = 1;
-  config.info.info[0].type = _NNS_INT32;
+  config.info.info[0].type = type;
   gst_tensor_parse_dimension (dim, config.info.info[0].dimension);
-  config.rate_n = 0;
+  config.rate_n = fps;
   config.rate_d = 1;
 
   caps = gst_tensors_caps_from_config (&config);
@@ -993,33 +993,37 @@ TEST (testTensorAggregatorCaps, defaultFramesDimIndivisible_n)
  * @brief Set up four-frame input and output windows that advance by two frames.
  */
 static GstHarness *
-_overlap_new ()
+_overlap_new (gint fps = 0)
 {
   GstHarness *h = gst_harness_new ("tensor_aggregator");
   g_object_set (h->element, "frames-in", 4, "frames-out", 4, "frames-flush", 2, NULL);
-  gst_harness_set_src_caps (h, _aggr_caps_new ("4"));
+  gst_harness_set_src_caps (h, _aggr_caps_new ("4", fps));
   return h;
 }
 
 /**
- * @brief Push four consecutive frame numbers for one client.
+ * @brief Push four consecutive frame numbers for one client, with the given PTS and DTS.
  */
 static void
-_overlap_push (GstHarness *h, gint start, gint64 client = 0)
+_overlap_push (GstHarness *h, gint start, gint64 client = 0,
+    GstClockTime pts = GST_CLOCK_TIME_NONE, GstClockTime dts = GST_CLOCK_TIME_NONE)
 {
   const gint data[] = { start, start + 1, start + 2, start + 3 };
   GstBuffer *buf = gst_harness_create_buffer (h, sizeof (data));
   gst_buffer_fill (buf, 0, data, sizeof (data));
+  GST_BUFFER_PTS (buf) = pts;
+  GST_BUFFER_DTS (buf) = dts;
   if (client)
     gst_buffer_add_meta_query (buf)->client_id = client;
   EXPECT_EQ (gst_harness_push (h, buf), GST_FLOW_OK);
 }
 
 /**
- * @brief Check all four frame numbers, including those from the previous input.
+ * @brief Check PTS, DTS and all four frame numbers, including those from the previous input.
  */
 static void
-_overlap_check (GstHarness *h, gint start)
+_overlap_check (GstHarness *h, gint start, GstClockTime pts = GST_CLOCK_TIME_NONE,
+    GstClockTime dts = GST_CLOCK_TIME_NONE)
 {
   GstBuffer *out = gst_harness_try_pull (h);
   ASSERT_NE (out, nullptr);
@@ -1028,6 +1032,8 @@ _overlap_check (GstHarness *h, gint start)
   EXPECT_EQ (gst_buffer_extract (out, 0, data, sizeof (data)), sizeof (data));
   for (gint i = 0; i < 4; ++i)
     EXPECT_EQ (data[i], start + i);
+  EXPECT_EQ (GST_BUFFER_PTS (out), pts);
+  EXPECT_EQ (GST_BUFFER_DTS (out), dts);
   gst_buffer_unref (out);
 }
 
@@ -1043,6 +1049,21 @@ TEST (testTensorAggregatorOverlap, equalSizes)
   EXPECT_EQ (gst_harness_buffers_received (h), 3U);
   _overlap_check (h, 3);
   _overlap_check (h, 5);
+  gst_harness_teardown (h);
+}
+
+/**
+ * @brief The middle window starts two frames after the previous input. PTS is one frame ahead of DTS.
+ */
+TEST (testTensorAggregatorOverlap, timestamps)
+{
+  GstHarness *h = _overlap_new (30);
+  _overlap_push (h, 1, 0, 33333333, 0);
+  _overlap_push (h, 5, 0, 166666666, 133333333);
+  EXPECT_EQ (gst_harness_buffers_received (h), 3U);
+  _overlap_check (h, 1, 33333333, 0);
+  _overlap_check (h, 3, 99999999, 66666666);
+  _overlap_check (h, 5, 166666666, 133333333);
   gst_harness_teardown (h);
 }
 
@@ -1106,6 +1127,37 @@ TEST (testTensorAggregatorOverlap, noOldLayout_n)
     EXPECT_EQ (memcmp (actual, data, sizeof (data)), 0);
     gst_buffer_unref (out);
   }
+  gst_harness_teardown (h);
+}
+
+/**
+ * @brief Frames retained before a type change of the same size must not enter the new window.
+ */
+TEST (testTensorAggregatorOverlap, noOldType_n)
+{
+  GstHarness *h = _overlap_new ();
+  _overlap_push (h, 1);
+  _overlap_check (h, 1);
+  gst_harness_set_src_caps (h, _aggr_caps_new ("4", 0, _NNS_UINT32));
+  _overlap_push (h, 5);
+  EXPECT_EQ (gst_harness_buffers_received (h), 2U);
+  _overlap_check (h, 5);
+  gst_harness_teardown (h);
+}
+
+/**
+ * @brief Changing only the framerate keeps the retained half of a window.
+ */
+TEST (testTensorAggregatorOverlap, framerateChangeKeepsFrames)
+{
+  GstHarness *h = _overlap_new (30);
+  _overlap_push (h, 1);
+  _overlap_check (h, 1);
+  gst_harness_set_src_caps (h, _aggr_caps_new ("4", 15));
+  _overlap_push (h, 5);
+  EXPECT_EQ (gst_harness_buffers_received (h), 3U);
+  _overlap_check (h, 3);
+  _overlap_check (h, 5);
   gst_harness_teardown (h);
 }
 
