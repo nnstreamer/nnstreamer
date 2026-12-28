@@ -199,6 +199,9 @@ il_decode (void **pdata, const GstTensorsConfig * config,
       search_max_case (uint8_t, _NNS_UINT8);
       search_max_case (double, _NNS_FLOAT64);
       search_max_case (float, _NNS_FLOAT32);
+#ifdef FLOAT16_SUPPORT
+      search_max_case (float16, _NNS_FLOAT16);
+#endif /* FLOAT16_SUPPORT */
       search_max_case (int64_t, _NNS_INT64);
       search_max_case (uint64_t, _NNS_UINT64);
     default:

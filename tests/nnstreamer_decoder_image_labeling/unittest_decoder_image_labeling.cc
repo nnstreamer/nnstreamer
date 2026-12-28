@@ -332,6 +332,48 @@ TEST_F (tensorDecoderImageLabeling, decodeWithoutLabels_n)
   gst_tensors_config_free (&config);
 }
 
+#ifdef FLOAT16_SUPPORT
+/**
+ * @brief Compare negative half scores numerically and keep the first maximum.
+ */
+TEST_F (tensorDecoderImageLabeling, decodeFloat16)
+{
+  float16 scores[NUM_LABELS] = { -4, -1, -1, -2 };
+  GstTensorsConfig config;
+  gchar *label;
+
+  ASSERT_TRUE (decoder->setOption (&pdata, 0, label_file));
+  setConfig (&config, _NNS_FLOAT16, NUM_LABELS);
+
+  EXPECT_EQ (decode (&config, scores, &label), GST_FLOW_OK);
+  EXPECT_STREQ (label, "cat");
+  g_free (label);
+
+  scores[3] = (float16) 0.5f;
+  EXPECT_EQ (decode (&config, scores, &label), GST_FLOW_OK);
+  EXPECT_STREQ (label, "bird");
+  g_free (label);
+  gst_tensors_config_free (&config);
+}
+
+/**
+ * @brief The highest half score must have a corresponding label.
+ */
+TEST_F (tensorDecoderImageLabeling, decodeFloat16MissingLabel_n)
+{
+  float16 scores[NUM_LABELS + 1] = { 0 };
+  GstTensorsConfig config;
+  gchar *label;
+
+  ASSERT_TRUE (decoder->setOption (&pdata, 0, label_file));
+  setConfig (&config, _NNS_FLOAT16, NUM_LABELS + 1);
+  scores[NUM_LABELS] = 1;
+
+  EXPECT_EQ (decode (&config, scores, &label), GST_FLOW_ERROR);
+  EXPECT_TRUE (label == NULL);
+  gst_tensors_config_free (&config);
+}
+#else
 /**
  * @brief A score type the decoder does not search is refused.
  */
@@ -348,6 +390,7 @@ TEST_F (tensorDecoderImageLabeling, decodeUnsupportedType_n)
   EXPECT_TRUE (label == NULL);
   gst_tensors_config_free (&config);
 }
+#endif /* FLOAT16_SUPPORT */
 
 /**
  * @brief A label file that cannot be read is refused.
