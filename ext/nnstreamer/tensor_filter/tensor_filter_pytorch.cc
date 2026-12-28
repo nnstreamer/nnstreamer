@@ -418,7 +418,8 @@ TorchCore::processIValue (
   }
 
   /** @todo avoid this memcpy */
-  std::memcpy (output[idx].data, output_tensor.data_ptr (), output_tensor.nbytes ());
+  if (output_tensor.nbytes () > 0)
+    std::memcpy (output[idx].data, output_tensor.data_ptr (), output_tensor.nbytes ());
   return 0;
 }
 

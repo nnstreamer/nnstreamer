@@ -549,17 +549,20 @@ static gboolean
 gst_data_repo_sink_set_caps (GstBaseSink * bsink, GstCaps * caps)
 {
   GstDataRepoSink *sink;
+  GstCaps *old_caps;
 
   sink = GST_DATA_REPO_SINK (bsink);
   GST_INFO_OBJECT (sink, "set caps %" GST_PTR_FORMAT, caps);
 
-  if (sink->fixed_caps) {
-    gst_caps_unref (sink->fixed_caps);
-    sink->fixed_caps = NULL;
-  }
-
   sink->data_type = gst_data_repo_get_data_type_from_caps (caps);
+
+  /* get_caps reads the caps from the thread of a caps query. */
+  GST_OBJECT_LOCK (sink);
+  old_caps = sink->fixed_caps;
   sink->fixed_caps = gst_caps_copy (caps);
+  GST_OBJECT_UNLOCK (sink);
+  if (old_caps)
+    gst_caps_unref (old_caps);
 
   gst_data_repo_sink_set_is_static_tensors (sink);
 

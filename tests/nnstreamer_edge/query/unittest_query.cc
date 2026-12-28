@@ -2485,6 +2485,105 @@ TEST (tensorQuery, clientChainAfterFailedReconnect_n)
   g_mutex_clear (&peer.lock);
 }
 
+/** A thread that keeps changing the max-request property of a tensor_query_client */
+typedef struct {
+  GstElement *client; /**< the client */
+  gint rounds; /**< the number of times it set the property */
+  gint stop; /**< set to stop the thread */
+} MaxRequestChanger;
+
+/**
+ * @brief Set max-request to 1 and 2 in turn until the test stops it.
+ */
+static gpointer
+_change_max_request (gpointer user_data)
+{
+  MaxRequestChanger *changer = (MaxRequestChanger *) user_data;
+
+  while (!g_atomic_int_get (&changer->stop)) {
+    guint round = (guint) g_atomic_int_add (&changer->rounds, 1);
+
+    g_object_set (changer->client, "max-request", 1U + round % 2U, nullptr);
+    g_usleep (10);
+  }
+
+  return nullptr;
+}
+
+/**
+ * @brief tensor_query_client keeps to max-request while another thread changes it, and follows the last value.
+ * The server never answers, so the client sends one request more than the largest limit it saw.
+ */
+TEST (tensorQuery, clientMaxRequestChangedWhileStreaming)
+{
+  const gchar *caps = "other/tensors,format=(string)static,num_tensors=(int)1,"
+                      "dimensions=(string)4,types=(string)uint8,framerate=(fraction)0/1";
+  const guint num_inputs = 400U;
+  GstElement *client;
+  GstPad *sinkpad;
+  GThread *thread;
+  nns_edge_h server_h = nullptr;
+  MaxRequestChanger changer;
+  RawPeer peer;
+  gchar *caps_info, *port_str;
+  guint i, waited, max_request = 0, port = get_available_port ();
+
+  g_mutex_init (&peer.lock);
+  peer.client_id = nullptr;
+  peer.requests = 0;
+
+  EXPECT_EQ (nns_edge_create_handle ("rawserver", NNS_EDGE_CONNECT_TYPE_TCP,
+                 NNS_EDGE_NODE_TYPE_QUERY_SERVER, &server_h),
+      NNS_EDGE_ERROR_NONE);
+  nns_edge_set_event_callback (server_h, _raw_peer_event_cb, &peer);
+  nns_edge_set_info (server_h, "HOST", "127.0.0.1");
+  port_str = g_strdup_printf ("%u", port);
+  nns_edge_set_info (server_h, "PORT", port_str);
+  g_free (port_str);
+  caps_info = g_strdup_printf (
+      "@query_server_src_caps@%s@query_server_sink_caps@%s", caps, caps);
+  nns_edge_set_info (server_h, "CAPS", caps_info);
+  g_free (caps_info);
+  EXPECT_EQ (nns_edge_start (server_h), NNS_EDGE_ERROR_NONE);
+
+  client = _make_bare_client (port, &sinkpad);
+  EXPECT_TRUE (_send_caps (sinkpad, caps));
+
+  changer.client = client;
+  changer.rounds = 0;
+  changer.stop = FALSE;
+  thread = g_thread_new ("max-request", _change_max_request, &changer);
+  for (waited = 0; waited < 5000U && g_atomic_int_get (&changer.rounds) < 2; waited++)
+    g_usleep (1000);
+  EXPECT_GE (g_atomic_int_get (&changer.rounds), 2);
+
+  for (i = 0; i < num_inputs; i++)
+    EXPECT_EQ (gst_pad_chain (sinkpad, _static_input ()), GST_FLOW_OK);
+
+  g_atomic_int_set (&changer.stop, TRUE);
+  g_thread_join (thread);
+
+  EXPECT_TRUE (_wait_requests (&peer, 2U, 5000U));
+  EXPECT_FALSE (_wait_requests (&peer, 4U, 300U));
+
+  g_object_set (client, "max-request", 5U, nullptr);
+  g_object_get (client, "max-request", &max_request, nullptr);
+  EXPECT_EQ (max_request, 5U);
+
+  for (i = 0; i < 10U; i++)
+    EXPECT_EQ (gst_pad_chain (sinkpad, _static_input ()), GST_FLOW_OK);
+  EXPECT_TRUE (_wait_requests (&peer, 6U, 5000U));
+  EXPECT_FALSE (_wait_requests (&peer, 7U, 300U));
+
+  gst_object_unref (sinkpad);
+  EXPECT_EQ (gst_element_set_state (client, GST_STATE_NULL), GST_STATE_CHANGE_SUCCESS);
+  gst_object_unref (client);
+  nns_edge_release_handle (server_h);
+
+  g_free (peer.client_id);
+  g_mutex_clear (&peer.lock);
+}
+
 /**
  * @brief A tensor_query_client pipeline and the tensor_query_serversrc -> tensor_query_serversink pipeline it queries.
  */

@@ -1,0 +1,142 @@
+name: Nightly extended tests
+
+# Tests of the main branch that are too slow or too broad for every PR.
+# Actions stops a schedule after 60 days without a commit; enable it again there.
+on:
+  schedule:
+    # 06:30 KST, after the nightly builds of 19:00 to 20:00 UTC
+    - cron: "30 21 * * 0-4"
+  workflow_dispatch:
+  # A PR that changes these files must not break the nightly run.
+  pull_request:
+    branches: [ main ]
+    paths:
+      - '.github/workflows/nightly_extended.yml'
+      - '.github/workflows/nightly_extended.scripts/**'
+      - 'tools/debugging/tsan_suppression'
+
+permissions:
+  contents: read
+
+env:
+  CC: gcc
+  CXX: g++
+  # The registry scan must run in the instrumented process.
+  GST_REGISTRY_FORK: "no"
+
+jobs:
+  asan-ubsan:
+    name: Unit tests with ASan and UBSan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # These must be in the results. The features that are "enabled" below, not
+      # "auto", fail the setup when their dependency is lost.
+      REQUIRED_TESTS: >-
+        unittest_common unittest_sink unittest_plugins unittest_src_iio
+        unittest_edge unittest_query unittest_query_server
+        unittest_mqtt unittest_mqtt_src unittest_mqtt_w_helper
+        unittest_join unittest_datareposrc unittest_datareposink
+        unittest_trainer unittest_filter_common unittest_filter_custom
+        unittest_filter_pytorch_mock unittest_filter_hailort
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install dependencies
+      run: |
+        bash .github/workflows/refresh_ppa.sh
+        sudo apt-get -o Acquire::Retries=3 install -y build-essential meson ninja-build pkg-config jq \
+          libglib2.0-dev libjson-glib-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+          gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+          libunwind-dev libgtest-dev liborc-0.4-dev libpng-dev flex bison \
+          python3-dev python3-numpy libprotobuf-dev protobuf-compiler \
+          libflatbuffers-dev flatbuffers-compiler liblua5.1-0-dev \
+          libpaho-mqtt-dev libssl-dev mosquitto mosquitto-clients \
+          nnstreamer-edge-dev tensorflow2-lite-dev
+    - name: Build
+      # Negative tests pass enum values that are out of range on purpose, and
+      # the code under test refuses them; -fsanitize=enum would report the load.
+      run: |
+        sudo systemctl start mosquitto
+        flags="-fno-sanitize-recover=undefined -fno-sanitize=enum"
+        meson setup build --wrap-mode=nodownload --buildtype=debug \
+          -Db_sanitize=address,undefined -Db_lundef=false \
+          -Dc_args="$flags" -Dcpp_args="$flags" \
+          -Dmqtt-support=enabled -Dnnstreamer-edge-support=enabled -Ddatarepo-support=enabled \
+          -Dprotobuf-support=enabled -Dflatbuf-support=enabled -Dpython3-support=enabled \
+          -Dlua-support=enabled -Dtflite2-support=enabled
+        # Without a broker meson leaves out the MQTT cases that need one.
+        grep -q -- '-D__MQTT_BROKER_ENABLED__=1' build/build.ninja
+        meson compile -C build
+    - name: Test
+      # Leaks are left to the Valgrind job of PR CI: plugins are unloaded before
+      # LeakSanitizer looks, so it can neither name nor suppress their reports.
+      # The ODR check reads the globals of unloaded plugins and may crash.
+      # A test of tensor_sparse asks for more memory than there is.
+      run: |
+        export ASAN_OPTIONS="detect_leaks=0:detect_odr_violation=0:allocator_may_return_null=1"
+        export UBSAN_OPTIONS="print_stacktrace=1"
+        meson test -C build --no-rebuild --timeout-multiplier 6 --print-errorlogs
+    - name: Check that the tests really ran
+      run: bash .github/workflows/nightly_extended.scripts/check_test_results.sh build $REQUIRED_TESTS
+    - uses: actions/upload-artifact@v4
+      if: failure()
+      with:
+        name: asan-ubsan-logs
+        path: build/meson-logs/
+
+  tsan:
+    name: Threaded tests with TSan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # The unit tests of tensor_filter are left out: their races between a caps
+      # query, a property and the streaming thread are not fixed yet.
+      TSAN_TESTS: >-
+        unittest_edge unittest_query unittest_query_server
+        unittest_mqtt unittest_mqtt_src unittest_mqtt_w_helper
+        unittest_join unittest_repo unittest_watchdog
+        unittest_datareposrc unittest_datareposink unittest_src_iio
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install dependencies
+      run: |
+        sudo sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/ubuntu.sources
+        bash .github/workflows/refresh_ppa.sh
+        sudo apt-get -o Acquire::Retries=3 build-dep -y glib2.0
+        sudo apt-get -o Acquire::Retries=3 install -y build-essential meson ninja-build pkg-config jq \
+          libjson-glib-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+          gstreamer1.0-plugins-good libunwind-dev libgtest-dev liborc-0.4-dev libpng-dev flex bison \
+          libpaho-mqtt-dev libssl-dev mosquitto mosquitto-clients nnstreamer-edge-dev
+    - name: Build GLib and GStreamer with TSan
+      # TSan does not see the locks of an uninstrumented GLib and reports
+      # hundreds of false races, so build the versions of the distribution again.
+      run: bash .github/workflows/nightly_extended.scripts/build_tsan_gstreamer.sh "$HOME/tsan-prefix"
+    - name: Build
+      # TSan of gcc cannot map its shadow memory with the ASLR of this kernel.
+      run: |
+        sudo systemctl start mosquitto
+        TSAN_OPTIONS=report_bugs=0 setarch -R meson setup build --wrap-mode=nodownload --buildtype=debug \
+          -Db_sanitize=thread -Db_lundef=false \
+          -Dmqtt-support=enabled -Dnnstreamer-edge-support=enabled -Ddatarepo-support=enabled \
+          -Dpython3-support=disabled -Dtflite2-support=disabled
+        # Without a broker meson leaves out the MQTT cases that need one.
+        grep -q -- '-D__MQTT_BROKER_ENABLED__=1' build/build.ninja
+        TSAN_OPTIONS=report_bugs=0 setarch -R meson compile -C build
+    - name: Test
+      run: |
+        mkdir -p tsan-logs
+        export TSAN_OPTIONS="exitcode=66:second_deadlock_stack=1:suppressions=$PWD/tools/debugging/tsan_suppression:log_path=$PWD/tsan-logs/tsan"
+        ldd build/gst/nnstreamer/libnnstreamer.so | grep -q "$HOME/tsan-prefix/lib/libgstreamer-1.0.so"
+        setarch -R meson test -C build --no-rebuild --timeout-multiplier 6 $TSAN_TESTS
+    - name: Check that the tests really ran
+      run: bash .github/workflows/nightly_extended.scripts/check_test_results.sh build $TSAN_TESTS
+    - name: Show the reports
+      if: failure()
+      run: find tsan-logs -type f -exec grep -h "^SUMMARY" {} + | sort | uniq -c | sort -rn || true
+    - uses: actions/upload-artifact@v4
+      if: failure()
+      with:
+        name: tsan-logs
+        path: |
+          tsan-logs/
+          build/meson-logs/

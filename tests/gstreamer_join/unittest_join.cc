@@ -40,7 +40,7 @@ new_data_cb (GstElement *element, GstBuffer *buffer, gpointer user_data)
   GstMapInfo info_res;
   gboolean mapped;
   gint *output, i;
-  gint index = *(gint *) user_data;
+  gint index = g_atomic_int_get ((gint *) user_data);
   (void) element;
 
   data_received++;
@@ -103,11 +103,11 @@ TEST (join, normal0)
   EXPECT_EQ (setPipelineStateSync (pipeline, GST_STATE_PLAYING, UNITTEST_STATECHANGE_TIMEOUT), 0);
   g_usleep (100000);
 
-  idx = 0;
+  g_atomic_int_set (&idx, 0);
   EXPECT_EQ (gst_app_src_push_buffer (GST_APP_SRC (appsrc_handle_0), buf_0), GST_FLOW_OK);
   g_usleep (100000);
 
-  idx = 1;
+  g_atomic_int_set (&idx, 1);
   EXPECT_EQ (gst_app_src_push_buffer (GST_APP_SRC (appsrc_handle_1), buf_1), GST_FLOW_OK);
   g_usleep (100000);
 
@@ -121,7 +121,7 @@ TEST (join, normal0)
   gst_object_unref (active_pad);
   g_free (active_name);
 
-  idx = 0;
+  g_atomic_int_set (&idx, 0);
   EXPECT_EQ (gst_app_src_push_buffer (GST_APP_SRC (appsrc_handle_0), buf_3), GST_FLOW_OK);
   g_usleep (100000);
 
@@ -243,7 +243,7 @@ run_eos_cycle (GstElement *pipeline, GstElement *appsrc_0, GstElement *appsrc_1,
 {
   ASSERT_EQ (setPipelineStateSync (pipeline, GST_STATE_PLAYING, UNITTEST_STATECHANGE_TIMEOUT), 0);
 
-  *idx = 0;
+  g_atomic_int_set (idx, 0);
   ASSERT_EQ (gst_app_src_push_buffer (GST_APP_SRC (appsrc_0),
                  gst_buffer_new_wrapped (_g_memdup (test_frames[0], 192), 192)),
       GST_FLOW_OK);
@@ -252,7 +252,7 @@ run_eos_cycle (GstElement *pipeline, GstElement *appsrc_0, GstElement *appsrc_1,
   EXPECT_EQ (gst_app_src_end_of_stream (GST_APP_SRC (appsrc_0)), GST_FLOW_OK);
   EXPECT_EQ (pop_eos_or_error (pipeline, 300), GST_MESSAGE_UNKNOWN);
 
-  *idx = 1;
+  g_atomic_int_set (idx, 1);
   ASSERT_EQ (gst_app_src_push_buffer (GST_APP_SRC (appsrc_1),
                  gst_buffer_new_wrapped (_g_memdup (test_frames[1], 192), 192)),
       GST_FLOW_OK);
@@ -365,7 +365,7 @@ TEST (join, eosAfterRestartWithIdleBranch)
   EXPECT_TRUE (gst_bin_remove (GST_BIN (pipeline), appsrc_1));
 
   ASSERT_EQ (setPipelineStateSync (pipeline, GST_STATE_PLAYING, UNITTEST_STATECHANGE_TIMEOUT), 0);
-  idx = 0;
+  g_atomic_int_set (&idx, 0);
   ASSERT_EQ (gst_app_src_push_buffer (GST_APP_SRC (appsrc_0),
                  gst_buffer_new_wrapped (_g_memdup (test_frames[0], 192), 192)),
       GST_FLOW_OK);
@@ -456,7 +456,7 @@ TEST (join, eosAfterPadRelease)
   data_received = 0;
   ASSERT_EQ (setPipelineStateSync (pipeline, GST_STATE_PLAYING, UNITTEST_STATECHANGE_TIMEOUT), 0);
 
-  idx = 1;
+  g_atomic_int_set (&idx, 1);
   ASSERT_EQ (gst_app_src_push_buffer (GST_APP_SRC (appsrc_1),
                  gst_buffer_new_wrapped (_g_memdup (test_frames[1], 192), 192)),
       GST_FLOW_OK);
@@ -466,7 +466,7 @@ TEST (join, eosAfterPadRelease)
   EXPECT_EQ (pop_eos_or_error (pipeline, 300), GST_MESSAGE_UNKNOWN);
 
   /* sink_0 streams last, so it is the active pad when it is released. */
-  idx = 0;
+  g_atomic_int_set (&idx, 0);
   ASSERT_EQ (gst_app_src_push_buffer (GST_APP_SRC (appsrc_0),
                  gst_buffer_new_wrapped (_g_memdup (test_frames[0], 192), 192)),
       GST_FLOW_OK);

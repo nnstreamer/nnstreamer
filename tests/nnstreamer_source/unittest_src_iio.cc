@@ -334,6 +334,7 @@ build_dev_dir_dev_data (iio_dev_dir_struct *iio_dev)
     if (iio_dev->dev_device_dir_fd < 0) {
       status = -1;
     }
+    pthread_join (thread_read, NULL);
   }
 
   return status;
@@ -1737,6 +1738,8 @@ TEST (testTensorSrcIio, setFrequency_n)
   /** delete device structure */
   gst_object_unref (src_iio);
   gst_object_unref (src_iio_pipeline);
+  ASSERT_EQ (destroy_dev_dir (dev0), 0);
+  clean_iio_dev_structure (dev0);
 }
 
 /**
@@ -1771,6 +1774,10 @@ TEST (testTensorSrcIio, setBaseDir_n)
   /** teardown */
   gst_object_unref (src_iio);
   gst_harness_teardown (hrnss);
+
+  /** delete device structure */
+  ASSERT_EQ (destroy_dev_dir (dev0), 0);
+  clean_iio_dev_structure (dev0);
 }
 
 /**

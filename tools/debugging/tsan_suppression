@@ -1,0 +1,38 @@
+# ThreadSanitizer suppressions for nnstreamer on TSan-built GLib and GStreamer.
+#
+# Every entry names a function or a source file of GLib or GStreamer, as
+# race_top: it matches only when that code itself makes one of the two racing
+# accesses. Do not add code of nnstreamer, and do not suppress a whole library:
+# the write of a race on our own data often happens inside g_free() or
+# gst_caps_copy().
+
+# The debug trace of a ref or unref reads the reference count without an atomic.
+race_top:^gst_object_unref$
+race_top:^object_ref$
+race_top:^g_object_unref$
+race_top:^ref_data$
+race_top:^unref_data$
+
+# GstPad and the base classes write the pad flags, the last flow return and the
+# EOS state under the object lock or the stream lock, and read them under the
+# other one or without a lock. The reads are all over these files.
+race_top:gst/gstpad.c
+race_top:gst/gstbin.c
+race_top:gst/base/gstbasesrc.c
+race_top:gst/base/gstbasesink.c
+
+# GstClock keeps last_time under a seqlock, and its readers update it.
+race_top:^gst_clock_adjust_unlocked$
+
+# GstVideoFilter writes a field of its class whenever it gets caps.
+race_top:^gst_video_filter_set_caps$
+
+# These keep a plain static variable: the debug threshold, the error quarks,
+# the counter of temporary file names and the cached G_MESSAGES_DEBUG.
+race_top:^gst_debug_category_set_threshold$
+race_top:gst/gsterror.c
+race_top:^get_tmp_file$
+race_top:^should_drop_message$
+
+# This reads the flags of a GSource without the lock of its context.
+race_top:^g_source_is_destroyed$
