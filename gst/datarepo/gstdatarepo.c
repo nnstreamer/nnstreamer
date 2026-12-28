@@ -90,7 +90,7 @@ gst_data_repo_is_valid_image_location (const gchar * location)
       p += digits;
     }
 
-    /* Wider modifiers are kept for working locations such as "%04ld". */
+    /* gst_data_repo_get_image_filename () drops the wider modifiers. */
     if (g_str_has_prefix (p, "hh") || g_str_has_prefix (p, "ll"))
       p += 2;
     else if (*p != '\0' && strchr ("hljzt", *p) != NULL)
@@ -103,6 +103,51 @@ gst_data_repo_is_valid_image_location (const gchar * location)
   }
 
   return TRUE;
+}
+
+/**
+ * @brief Get the file name of the image at @a index.
+ * @param location The file name pattern gst_data_repo_is_valid_image_location() accepts.
+ * @param index The index of the image.
+ * @return Newly allocated file name. Free it with g_free().
+ * @note The index is an unsigned int, so the modifiers of a wider argument, as in
+ *       "%04lld", are dropped: printf would read past the index on 32-bit systems.
+ */
+gchar *
+gst_data_repo_get_image_filename (const gchar * location, guint index)
+{
+  g_autofree gchar *format = NULL;
+  const gchar *p = location;
+  gchar *filename, *q;
+
+  g_return_val_if_fail (location != NULL, NULL);
+
+  q = format = g_malloc (strlen (location) + 1);
+  while (*p != '\0') {
+    *q++ = *p;
+    if (*p++ != '%')
+      continue;
+
+    /* up to the conversion, or to the second '%' of "%%" */
+    for (; *p != '\0' && strchr ("diouxX%", *p) == NULL; p++) {
+      if (strchr ("ljzt", *p) == NULL)
+        *q++ = *p;
+    }
+    if (*p != '\0')
+      *q++ = *p++;
+  }
+  *q = '\0';
+
+#ifdef __GNUC__
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-nonliteral"
+#endif
+  filename = g_strdup_printf (format, index);
+#ifdef __GNUC__
+#pragma GCC diagnostic pop
+#endif
+
+  return filename;
 }
 
 /**

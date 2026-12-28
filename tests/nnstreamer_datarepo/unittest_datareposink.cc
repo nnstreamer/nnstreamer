@@ -603,6 +603,9 @@ TEST (datareposink, writeImageLocationPlaceholders)
     { "fmt_%hd.png", { "fmt_0.png", "fmt_1.png", "fmt_2.png" } },
     { "fmt_%hhu.png", { "fmt_0.png", "fmt_1.png", "fmt_2.png" } },
     { "fmt_%zu.png", { "fmt_0.png", "fmt_1.png", "fmt_2.png" } },
+    { "fmt_%jd.png", { "fmt_0.png", "fmt_1.png", "fmt_2.png" } },
+    { "fmt_%td.png", { "fmt_0.png", "fmt_1.png", "fmt_2.png" } },
+    { "fmt_%1$02lld.png", { "fmt_00.png", "fmt_01.png", "fmt_02.png" } },
     { "fmt_%1$02d.png", { "fmt_00.png", "fmt_01.png", "fmt_02.png" } },
   };
 

@@ -404,22 +404,11 @@ mem_map_error:
 static gchar *
 gst_data_repo_sink_get_image_filename (GstDataRepoSink * sink)
 {
-  gchar *filename = NULL;
-
   g_return_val_if_fail (sink != NULL, NULL);
   g_return_val_if_fail (sink->data_type == GST_DATA_REPO_DATA_IMAGE, NULL);
   g_return_val_if_fail (sink->filename != NULL, NULL);
 
-#ifdef __GNUC__
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wformat-nonliteral"
-#endif
-  filename = g_strdup_printf (sink->filename, sink->total_samples);
-#ifdef __GNUC__
-#pragma GCC diagnostic pop
-#endif
-
-  return filename;
+  return gst_data_repo_get_image_filename (sink->filename, sink->total_samples);
 }
 
 /**

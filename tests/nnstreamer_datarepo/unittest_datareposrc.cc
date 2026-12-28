@@ -1991,7 +1991,7 @@ TEST (datareposrc, readTensorsNoJSONSampleLargerThanFile_n)
   g_autofree gchar *str_pipeline = g_strdup_printf (
       "datareposrc name=src0 location=%s stop-sample-index=1 "
       "caps=\"other/tensors, format=(string)static, framerate=(fraction)0/1, "
-      "num_tensors=(int)1, dimensions=(string)100000:100000:1:1, types=(string)float32\" ! "
+      "num_tensors=(int)1, dimensions=(string)30000:30000:1:1, types=(string)float32\" ! "
       "fakesink name=sink0",
       file_path);
   GstElement *pipeline = gst_parse_launch (str_pipeline, NULL);
@@ -2000,6 +2000,8 @@ TEST (datareposrc, readTensorsNoJSONSampleLargerThanFile_n)
   _run_repo_pipeline (pipeline, &run);
   gst_object_unref (pipeline);
   _expect_refused (&run);
+  /* a truncated read of the sample ends in the same error code */
+  EXPECT_NE (strstr (run.error_debug, "is larger than"), nullptr) << run.error_debug;
 }
 
 /**
