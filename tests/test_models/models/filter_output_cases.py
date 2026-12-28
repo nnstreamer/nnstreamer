@@ -8,7 +8,7 @@
 # @author  MyungJoo Ham <myungjoo.ham@samsung.com>
 #
 # @note    The first custom argument selects what invoke returns.
-#          The filter takes a uint8 tensor of 8 and gives two uint8 tensors of 4.
+#          The filter takes a uint8 tensor of 8 and gives two outputs of 4 bytes.
 #          A failing case fails only its first invoke and copies afterwards.
 #          The kept case gives KEPT, the array this module holds, as its first output.
 
@@ -31,6 +31,9 @@ class CustomFilter:
         self.input_dims = [nns.TensorShape([8], np.uint8)]
         self.output_dims = [nns.TensorShape([4], np.uint8),
                             nns.TensorShape([4], np.uint8)]
+        if self.mode in ('swapped', 'swapped_wrong_type'):
+            self.output_dims = [nns.TensorShape([2], np.uint16),
+                                nns.TensorShape([2], np.uint16)]
         self.invoked = False
 
     ##
@@ -51,6 +54,15 @@ class CustomFilter:
     # @return output tensors of the requested case
     def invoke(self, input_array):
         data = input_array[0]
+        if self.mode in ('swapped', 'swapped_wrong_type'):
+            swapped = np.dtype(np.uint16).newbyteorder()
+            first = np.array([0x0102, 0x0304], dtype=swapped)
+            first.setflags(write=False)
+            second = np.array([0x0506, 0x0708], dtype=swapped)[::-1]
+            if self.mode == 'swapped_wrong_type' and not self.invoked:
+                second = second.view(np.dtype(np.int16).newbyteorder())
+            self.invoked = True
+            return [first, second]
         seq = np.arange(16, dtype=np.uint8)
         cases = {
             'alias': lambda: [data[:4], data[4:]],

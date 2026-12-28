@@ -629,10 +629,11 @@ PYCore::run (const GstTensorMemory *input, GstTensorMemory *output)
         break;
       }
 
-      /** the output buffer has to be contiguous and must not be given out already */
-      if (!PyArray_IS_C_CONTIGUOUS (output_array)
+      /** Present C-contiguous native data without changing the script's array. */
+      if (!PyArray_IS_C_CONTIGUOUS (output_array) || PyArray_ISBYTESWAPPED (output_array)
           || isReferencedData (PyArray_DATA (output_array), input, arrays)) {
-        output_array = (PyArrayObject *) PyArray_NewCopy (output_array, NPY_CORDER);
+        output_array = (PyArrayObject *) PyArray_CheckFromAny (item, nullptr, 0, 0,
+            NPY_ARRAY_C_CONTIGUOUS | NPY_ARRAY_NOTSWAPPED | NPY_ARRAY_ENSURECOPY, nullptr);
         if (nullptr == output_array) {
           Py_ERRMSG ("Failed to copy the output tensor\n");
           res = -ENOMEM;
