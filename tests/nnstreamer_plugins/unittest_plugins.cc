@@ -15875,6 +15875,76 @@ TEST (testTensorSparse, decInvalidSparseData_n)
   gst_harness_teardown (h);
 }
 
+#ifdef FLOAT16_SUPPORT
+/**
+ * @brief Round-trip binary16 through both sparse elements.
+ */
+TEST (testTensorSparse, float16RoundTrip)
+{
+  /** Both zeros, one, the smallest subnormal, minus two, infinity and a NaN. */
+  guint16 input[] = { 0, 0x8000, 0x3c00, 1, 0xc000, 0x7c00, 0x7e01 };
+  const guint16 expected[] = { 0, 0, 0x3c00, 1, 0xc000, 0x7c00, 0x7e01 };
+  const gchar *caps = "other/tensors,format=static,num_tensors=1,"
+                      "dimensions=(string)7:1:1:1,types=(string)float16,framerate=0/1";
+  GstHarness *enc = gst_harness_new ("tensor_sparse_enc");
+  GstHarness *dec = gst_harness_new ("tensor_sparse_dec");
+  GstTensorMetaInfo meta;
+  GstBuffer *buf = gst_buffer_new_allocate (NULL, sizeof (input), NULL);
+  guint16 result[G_N_ELEMENTS (input)];
+
+  gst_harness_set_src_caps_str (enc, caps);
+  gst_harness_set_sink_caps_str (dec, caps);
+  gst_harness_set_src_caps_str (dec, "other/tensors,format=sparse,framerate=0/1");
+  gst_buffer_fill (buf, 0, input, sizeof (input));
+  ASSERT_EQ (gst_harness_push (enc, buf), GST_FLOW_OK);
+  buf = gst_harness_try_pull (enc);
+  ASSERT_TRUE (buf != NULL);
+  gst_tensor_meta_info_init (&meta);
+  ASSERT_TRUE (gst_tensor_meta_info_parse_memory (&meta, gst_buffer_peek_memory (buf, 0)));
+  EXPECT_EQ (meta.type, (guint) _NNS_FLOAT16);
+  EXPECT_EQ (meta.sparse_info.nnz, 5U);
+
+  ASSERT_EQ (gst_harness_push (dec, buf), GST_FLOW_OK);
+  buf = gst_harness_try_pull (dec);
+  ASSERT_TRUE (buf != NULL);
+  EXPECT_EQ (gst_buffer_get_size (buf), sizeof (expected));
+  ASSERT_EQ (gst_buffer_extract (buf, 0, result, sizeof (result)), sizeof (result));
+  EXPECT_EQ (memcmp (result, expected, sizeof (expected)), 0);
+  gst_buffer_unref (buf);
+  gst_harness_teardown (dec);
+  gst_harness_teardown (enc);
+}
+
+/**
+ * @brief A float16 payload cannot satisfy equally wide uint16 output caps.
+ */
+TEST (testTensorSparse, float16TypeMismatch_n)
+{
+  guint16 one = 0x3c00;
+  GstTensorMetaInfo meta;
+  GstHarness *dec = gst_harness_new ("tensor_sparse_dec");
+  GstMemory *dense = gst_memory_new_wrapped (
+      GST_MEMORY_FLAG_READONLY, &one, sizeof (one), 0, sizeof (one), NULL, NULL);
+  GstMemory *sparse;
+
+  gst_tensor_meta_info_init (&meta);
+  meta.type = _NNS_FLOAT16;
+  meta.media_type = _NNS_TENSOR;
+  gst_tensor_parse_dimension ("1:1:1:1", meta.dimension);
+  sparse = gst_tensor_sparse_from_dense (&meta, dense);
+  gst_memory_unref (dense);
+  ASSERT_TRUE (sparse != NULL);
+
+  gst_harness_set_sink_caps_str (dec,
+      "other/tensors,format=static,num_tensors=1,"
+      "dimensions=(string)1:1:1:1,types=(string)uint16,framerate=0/1");
+  gst_harness_set_src_caps_str (dec, "other/tensors,format=sparse,framerate=0/1");
+  /* Incompatible output is dropped without failing the stream. */
+  EXPECT_EQ (gst_harness_push (dec, _sparse_new_buffer (sparse)), GST_FLOW_OK);
+  EXPECT_EQ (gst_harness_buffers_received (dec), 0U);
+  gst_harness_teardown (dec);
+}
+#else
 /**
  * @brief Test for tensor_sparse_enc, a tensor type the encoder cannot handle is
  *        rejected and its output buffer is released exactly once.
@@ -15890,7 +15960,7 @@ TEST (testTensorSparse, encUnsupportedType_n)
   h = gst_harness_new ("tensor_sparse_enc");
   ASSERT_TRUE (h != NULL);
 
-  /* float16 has no case in gst_tensor_sparse_from_dense(). */
+  /* This build has float16 support disabled. */
   gst_harness_set_src_caps_str (h,
       "other/tensors,format=static,num_tensors=1,"
       "dimensions=(string)40:1:1:1,types=(string)float16,framerate=0/1");
@@ -15908,6 +15978,7 @@ TEST (testTensorSparse, encUnsupportedType_n)
 
   gst_harness_teardown (h);
 }
+#endif
 
 /**
  * @brief Build a sparse int32 tensor memory from the given header fields.
