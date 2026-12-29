@@ -1890,7 +1890,7 @@ TEST (nnstreamerFilterTensorFlow2Lite, acceleratorReadBack)
 
 #if !defined(__TIZEN__) && !defined(__ANDROID__)
 /**
- * @brief Count the critical messages containing the needle.
+ * @brief Count the messages containing the needle.
  */
 typedef struct {
   const gchar *needle; /**< substring to look for */
@@ -1911,6 +1911,60 @@ _CaptureLog (const gchar *log_domain, GLogLevelFlags log_level,
   if (message && strstr (message, capture->needle))
     capture->matched++;
 }
+
+#ifndef TFLITE_QNN_DELEGATE_SUPPORTED
+/**
+ * @brief Observe DSP and power saver on the actual replacement interpreter.
+ */
+static int
+_ReloadQnnModel (const GstTensorFilterFramework *sp,
+    GstTensorFilterProperties *prop, void *data)
+{
+  /* QNN_BACKEND_DSP and QNN_PERFMODE_PowerSaver, both non-default. */
+  log_capture_s capture = { "QNN backend 3, performance mode 2", 0U };
+  guint id = g_log_set_handler (NULL, G_LOG_LEVEL_DEBUG, _CaptureLog, &capture);
+  int ret = _ReloadModel (sp, prop, data);
+  g_log_remove_handler (NULL, id);
+  EXPECT_EQ (capture.matched, 1U);
+  return ret;
+}
+
+/**
+ * @brief Both replacement interpreters must see the original QNN options.
+ * @note Without the SDK, observe the settings at delegate selection before
+ *       the CPU fallback. A successful reload alone cannot check them.
+ */
+TEST_F (nnstreamerFilterTensorFlow2LiteV1, reloadQnnOptions)
+{
+  gchar *model_file2;
+  prop.custom_properties = "Delegate:QNN,QNNBackend:DSP,QNNPerformanceMode:powersaver";
+  ASSERT_EQ (sp->open (&prop, &data), 0);
+  ASSERT_TRUE (_GetModelFilePath (&model_file2, 0));
+
+  model_files[0] = model_file2;
+  EXPECT_EQ (_ReloadQnnModel (sp, &prop, data), 0);
+  model_files[0] = model_file;
+  EXPECT_EQ (_ReloadQnnModel (sp, &prop, data), 0);
+  g_free (model_file2);
+}
+
+/**
+ * @brief A refused replacement must leave the QNN options for the next reload.
+ */
+TEST_F (nnstreamerFilterTensorFlow2LiteV1, reloadQnnAfterRefusal_n)
+{
+  gchar *incompatible;
+  prop.custom_properties = "Delegate:QNN,QNNBackend:DSP,QNNPerformanceMode:powersaver";
+  ASSERT_EQ (sp->open (&prop, &data), 0);
+  ASSERT_TRUE (_GetModelFilePath (&incompatible, 4));
+
+  model_files[0] = incompatible;
+  EXPECT_NE (_ReloadQnnModel (sp, &prop, data), 0);
+  model_files[0] = model_file;
+  EXPECT_EQ (_ReloadQnnModel (sp, &prop, data), 0);
+  g_free (incompatible);
+}
+#endif
 #endif
 
 /**

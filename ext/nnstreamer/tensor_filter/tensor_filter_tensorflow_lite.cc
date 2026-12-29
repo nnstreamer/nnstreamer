@@ -662,6 +662,7 @@ TFLiteInterpreter::loadModel (int num_threads, tflite_delegate_e delegate_e,
       }
     case TFLITE_DELEGATE_QNN:
       {
+        ml_logd ("QNN backend %d, performance mode %d", qnn_backend_type, qnn_performance_mode);
 #ifdef TFLITE_QNN_DELEGATE_SUPPORTED
         QnnDelegateApiVersion qnn_delegate_api_version = TfLiteQnnDelegateGetApiVersion ();
         nns_logi ("QNN Delegate API version: %u.%u.%u", qnn_delegate_api_version.major,
@@ -1452,6 +1453,8 @@ TFLiteCore::reloadModel (const char *_model_path)
   g_mutex_lock (&interpreter_lock);
   interpreter->getExtDelegate (&_ext_delegate_path, &_ext_delegate_kv);
   interpreter_sub->setExtDelegate (_ext_delegate_path, _ext_delegate_kv);
+  interpreter_sub->qnn_backend_type = interpreter->qnn_backend_type;
+  interpreter_sub->qnn_performance_mode = interpreter->qnn_performance_mode;
   /* a filter sharing the interpreter may replace these strings while it holds the interpreter */
   interpreter->lock ();
   interpreter->getCustomOp (&_custom_op_lib_path, &_custom_op_registerer);
