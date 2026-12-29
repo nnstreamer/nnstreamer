@@ -537,6 +537,27 @@ TEST_F (nnstreamerFilterPython3Output, keptArray)
 }
 
 /**
+ * @brief Wrapped outputs keep their references until returned after close.
+ */
+TEST_F (nnstreamerFilterPython3Output, releaseAfterClose)
+{
+  const guint8 second[4] = { 14, 15, 16, 17 };
+
+  ASSERT_EQ (openCase ("kept"), 0);
+  const Py_ssize_t refs = py_test_attr_refcount ("filter_output_cases", "KEPT");
+  ASSERT_GT (refs, 0);
+  ASSERT_EQ (sp->invoke (sp, &prop, data, &input, output), 0);
+  sp->close (&prop, &data);
+  ASSERT_EQ (data, nullptr);
+
+  EXPECT_EQ (py_test_attr_refcount ("filter_output_cases", "KEPT"), refs + 1);
+  expectOutput (1, second);
+  release (output[1].data);
+  release (output[0].data);
+  EXPECT_EQ (py_test_attr_refcount ("filter_output_cases", "KEPT"), refs);
+}
+
+/**
  * @brief Negative case with an output that is not a numpy array
  */
 TEST_F (nnstreamerFilterPython3Output, notArray_n)
