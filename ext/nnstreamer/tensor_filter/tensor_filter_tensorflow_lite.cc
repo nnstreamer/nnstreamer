@@ -662,6 +662,7 @@ TFLiteInterpreter::loadModel (int num_threads, tflite_delegate_e delegate_e,
       }
     case TFLITE_DELEGATE_QNN:
       {
+        ml_logd ("QNN backend %d, performance mode %d", qnn_backend_type, qnn_performance_mode);
 #ifdef TFLITE_QNN_DELEGATE_SUPPORTED
         QnnDelegateApiVersion qnn_delegate_api_version = TfLiteQnnDelegateGetApiVersion ();
         nns_logi ("QNN Delegate API version: %u.%u.%u", qnn_delegate_api_version.major,
