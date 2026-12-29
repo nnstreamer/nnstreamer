@@ -2294,6 +2294,45 @@ TEST_F (nnstreamerFilterTensorFlow2LiteCustomOp, sharedKeyFailedReopen_n)
 }
 
 /**
+ * @brief Failing to allocate tensors on a shared key preserves the running model.
+ */
+TEST_F (nnstreamerFilterTensorFlow2LiteCustomOp, sharedKeyAllocationFailure_n)
+{
+  const float expected[4] = { 3.0f, 5.0f, 7.0f, 9.0f };
+  gchar key[] = "custom_op_allocation_key";
+
+  expectOpens (g_strdup_printf ("CustomOp:%s", lib_path));
+  if (HasFailure ())
+    return;
+
+  /* A tensor_filter element creates the shared model table. */
+  gchar *desc = g_strdup_printf ("tensor_filter framework=tensorflow2-lite model=\"%s\" is-updatable=true "
+                                 "custom=CustomOp:%s shared-tensor-filter-key=%s",
+      model_file, lib_path, key);
+  GstHarness *h = gst_harness_new_parse (desc);
+  g_free (desc);
+  ASSERT_TRUE (h != NULL);
+  gst_harness_set_src_caps_str (h, "other/tensors,num_tensors=1,format=static,"
+                                   "types=float32,dimensions=(string)4:1,framerate=0/1");
+  _PushAffineBuffer (h, expected);
+
+  /* The second filter omits CustomOp. Only AllocateTensors notices the missing op. */
+  prop.shared_tensor_filter_key = key;
+  expectOpenFails (NULL, "Failed to allocate tensors");
+  prop.shared_tensor_filter_key = NULL;
+  _PushAffineBuffer (h, expected);
+
+  GstElement *filter = gst_harness_find_element (h, "tensor_filter");
+  EXPECT_TRUE (filter != NULL);
+  if (filter) {
+    g_object_set (filter, "model", model_file, NULL);
+    gst_object_unref (filter);
+    _PushAffineBuffer (h, expected);
+  }
+  gst_harness_teardown (h);
+}
+
+/**
  * @brief The model does not load without the library providing its custom op.
  */
 TEST_F (nnstreamerFilterTensorFlow2LiteCustomOp, notRegistered_n)

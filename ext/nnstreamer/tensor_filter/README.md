@@ -59,7 +59,7 @@ nnstreamer_tflite_register_custom_ops (tflite::MutableOpResolver *resolver)
   resolver->AddCustom ("MyOp", Register_MY_OP ());
 }
 ```
-Build and link the library against the same TensorFlow Lite version as the sub-plugin. A reloaded model gets the custom ops of the same option again. Filters sharing a model (```shared-tensor-filter-key```) run it with the custom ops of the filter opened last, as they do with its delegate, so give them all the same ```CustomOp``` option: a filter whose model then fails to load (for example, without the library its custom ops need) can leave the others without a working interpreter. ```tests/nnstreamer_filter_tensorflow2_lite/tflite_custom_op.cc``` is a working example.
+Build and link the library against the same TensorFlow Lite version as the sub-plugin. A reloaded model gets the custom ops of the same option again. Filters sharing a model (```shared-tensor-filter-key```) use the custom ops and delegate of the last filter that opened successfully. If another filter fails to load the model, the running filters keep their interpreter and its options. ```tests/nnstreamer_filter_tensorflow2_lite/tflite_custom_op.cc``` is a working example.
 
 The former ```tensorflow2-lite-custom``` subplugin, which used a custom tensorflow-lite binary, is removed (#4268); use ```tensorflow2-lite``` instead. Its meson option ```tflite2-custom-support``` is kept only so that existing build scripts passing it keep configuring. The option selects nothing, and ```-Dtflite2-custom-support=enabled``` is rejected at ```meson setup```. The option itself will be removed later (#4978), so drop it from build scripts.
 
