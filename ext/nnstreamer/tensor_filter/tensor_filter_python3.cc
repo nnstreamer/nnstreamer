@@ -81,6 +81,19 @@ enum class cb_type {
   CB_END,
 };
 
+using OutputArrays = std::map<void *, PyArrayObject *>;
+
+/**
+ * @brief Keep each array until DESTROY_NOTIFY, which can arrive on the empty
+ *        sub-plugin after the producing PYCore is gone. Access under the GIL.
+ */
+static OutputArrays &
+activeOutputs ()
+{
+  static OutputArrays arrays;
+  return arrays;
+}
+
 /**
  * @brief	Python embedding core structure
  */
@@ -100,7 +113,7 @@ class PYCore
   int setInputTensorDim (const GstTensorsInfo *in_info, GstTensorsInfo *out_info);
   int run (const GstTensorMemory *input, GstTensorMemory *output);
 
-  void freeOutputTensors (void *data);
+  static void freeOutputTensors (void *data);
 
   /** @brief Return callback type */
   cb_type getCbType ()
@@ -114,7 +127,6 @@ class PYCore
   const std::string module_args; /**< from custom property */
 
   std::string module_name;
-  std::map<void *, PyArrayObject *> outputArrayMap;
 
   cb_type callback_type;
 
@@ -131,7 +143,7 @@ class PYCore
   int checkTensorSize (GstTensorMemory *output, PyArrayObject *array);
   int checkTensorType (int nns_type, int np_type);
   bool isReferencedData (const void *data, const GstTensorMemory *input,
-      const std::vector<PyArrayObject *> &arrays);
+      const OutputArrays &arrays);
 
   /** @brief Lock python-related actions */
   void Py_LOCK ()
@@ -394,23 +406,18 @@ PYCore::checkTensorSize (GstTensorMemory *output, PyArrayObject *array)
  * @brief	check whether the data of an output array is owned by someone else
  * @param data   : the data of the output array
  * @param input  : the input tensors given to the script
- * @param arrays : the output arrays already taken in this invoke
+ * @param arrays : outstanding outputs, including earlier ones in this invoke
  * @return true if the data lies in an input tensor or is already handed out
  */
 bool
-PYCore::isReferencedData (const void *data, const GstTensorMemory *input,
-    const std::vector<PyArrayObject *> &arrays)
+PYCore::isReferencedData (
+    const void *data, const GstTensorMemory *input, const OutputArrays &arrays)
 {
   /** This is a private method that needs the lock kept locked */
   uintptr_t addr = (uintptr_t) data;
 
-  if (outputArrayMap.find ((void *) data) != outputArrayMap.end ())
+  if (arrays.count ((void *) data))
     return true;
-
-  for (PyArrayObject *array : arrays) {
-    if (PyArray_DATA (array) == data)
-      return true;
-  }
 
   for (unsigned int i = 0; i < inputTensorMeta.num_tensors; i++) {
     uintptr_t base = (uintptr_t) input[i].data;
@@ -549,12 +556,12 @@ PYCore::setInputTensorDim (const GstTensorsInfo *in_info, GstTensorsInfo *out_in
 void
 PYCore::freeOutputTensors (void *data)
 {
-  std::map<void *, PyArrayObject *>::iterator it;
-
-  it = outputArrayMap.find (data);
-  if (it != outputArrayMap.end ()) {
-    Py_SAFEDECREF (it->second);
-    outputArrayMap.erase (it);
+  auto &arrays = activeOutputs ();
+  auto it = arrays.find (data);
+  if (it != arrays.end ()) {
+    PyArrayObject *array = it->second;
+    arrays.erase (it);
+    Py_SAFEDECREF (array);
   } else {
     ml_loge ("Cannot find output data: 0x%lx", (unsigned long) data);
   }
@@ -574,7 +581,8 @@ PYCore::run (const GstTensorMemory *input, GstTensorMemory *output)
   GstTensorInfo *_info;
   int res = 0;
   PyObject *result;
-  std::vector<PyArrayObject *> arrays;
+  auto &arrays = activeOutputs ();
+  std::vector<void *> pending;
 
 #if (DBG)
   gint64 start_time = g_get_real_time ();
@@ -642,17 +650,18 @@ PYCore::run (const GstTensorMemory *input, GstTensorMemory *output)
         Py_INCREF (output_array);
       }
 
-      arrays.push_back (output_array);
+      /** A later NumPy copy can release the GIL, so claim this address now. */
+      void *data = PyArray_DATA (output_array);
+      arrays.emplace (data, output_array);
+      pending.push_back (data);
     }
 
     if (res == 0) {
-      for (unsigned int i = 0; i < outputTensorMeta.num_tensors; i++) {
-        output[i].data = PyArray_DATA (arrays[i]);
-        outputArrayMap.insert (std::make_pair (output[i].data, arrays[i]));
-      }
+      for (unsigned int i = 0; i < outputTensorMeta.num_tensors; i++)
+        output[i].data = pending[i];
     } else {
-      for (PyArrayObject *array : arrays)
-        Py_SAFEDECREF (array);
+      for (void *data : pending)
+        freeOutputTensors (data);
     }
     Py_SAFEDECREF (result);
   } else {
@@ -855,11 +864,8 @@ int
 TensorFilterPython::eventHandler (event_ops ops, GstTensorFilterFrameworkEventData &data)
 {
   if (ops == DESTROY_NOTIFY) {
-    if (core) {
-      PyGILGuard gil_guard;
-      core->freeOutputTensors (data.data);
-    }
-
+    PyGILGuard gil_guard;
+    PYCore::freeOutputTensors (data.data);
     return 0;
   }
 
