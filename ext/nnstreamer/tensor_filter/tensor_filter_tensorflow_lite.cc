@@ -281,6 +281,8 @@ class TFLiteInterpreter
   void *registerCustomOps (tflite::MutableOpResolver &resolver,
       const char *op_lib, const char *op_registerer);
 
+  void swapModel (TFLiteInterpreter &other);
+
   friend class TFLiteCore;
 };
 
@@ -293,7 +295,6 @@ class TFLiteCore
   TFLiteCore (const GstTensorFilterProperties *prop);
   ~TFLiteCore ();
   int init (tflite_option_s *option);
-  int loadModel (const char *op_lib, const char *op_registerer);
   int setInputTensorProp ();
   int setOutputTensorProp ();
   int getInputTensorDim (GstTensorsInfo *info);
@@ -370,6 +371,33 @@ TFLiteInterpreter::~TFLiteInterpreter ()
 
   gst_tensors_info_free (&inputTensorMeta);
   gst_tensors_info_free (&outputTensorMeta);
+}
+
+/**
+ * @brief Exchange a fully initialized model with the one shared by the filters.
+ * @note The caller holds the shared interpreter lock. Keep the mutex in place
+ *       and move the tensor caches with the interpreter that owns the tensors.
+ */
+void
+TFLiteInterpreter::swapModel (TFLiteInterpreter &other)
+{
+  std::swap (model_path, other.model_path);
+  std::swap (is_cached_after_first_invoke, other.is_cached_after_first_invoke);
+  std::swap (is_xnnpack_delegated, other.is_xnnpack_delegated);
+  std::swap (ext_delegate_path, other.ext_delegate_path);
+  std::swap (ext_delegate_kv_table, other.ext_delegate_kv_table);
+  std::swap (qnn_backend_type, other.qnn_backend_type);
+  std::swap (qnn_performance_mode, other.qnn_performance_mode);
+  std::swap (custom_op_lib_path, other.custom_op_lib_path);
+  std::swap (custom_op_registerer, other.custom_op_registerer);
+  std::swap (custom_op_lib, other.custom_op_lib);
+  std::swap (delegate_ptr, other.delegate_ptr);
+  std::swap (model, other.model);
+  std::swap (interpreter, other.interpreter);
+  std::swap (inputTensorMeta, other.inputTensorMeta);
+  std::swap (outputTensorMeta, other.outputTensorMeta);
+  std::swap (inputTensorPtr, other.inputTensorPtr);
+  std::swap (outputTensorPtr, other.outputTensorPtr);
 }
 
 /**
@@ -482,14 +510,15 @@ TFLiteInterpreter::loadModel (int num_threads, tflite_delegate_e delegate_e,
     const char *op_lib, const char *op_registerer)
 {
   TfLiteDelegate *delegate;
-  std::unique_ptr<tflite::FlatBufferModel> new_model;
+  /* Both open and reload build in a fresh wrapper before publishing it. */
+  g_return_val_if_fail (!interpreter, -EINVAL);
 #if (DBG)
   gint64 start_time, stop_time;
   start_time = g_get_monotonic_time ();
 #endif
 
-  new_model = tflite::FlatBufferModel::BuildFromFile (model_path);
-  if (!new_model) {
+  model = tflite::FlatBufferModel::BuildFromFile (model_path);
+  if (!model) {
     ml_loge ("Failed to mmap model\n");
     return -1;
   }
@@ -504,19 +533,12 @@ TFLiteInterpreter::loadModel (int num_threads, tflite_delegate_e delegate_e,
 #else
   tflite::ops::builtin::BuiltinOpResolver resolver;
 #endif
-  /* register before the current interpreter, which other filters may share, is destroyed */
-  std::unique_ptr<void, int (*) (void *)> new_custom_op_lib (nullptr, dlclose);
   if (op_lib) {
-    new_custom_op_lib.reset (registerCustomOps (resolver, op_lib, op_registerer));
-    if (!new_custom_op_lib)
+    custom_op_lib.reset (registerCustomOps (resolver, op_lib, op_registerer));
+    if (!custom_op_lib)
       return -2;
   }
 
-  interpreter = nullptr;
-  model = std::move (new_model);
-  if (new_custom_op_lib)
-    custom_op_lib = std::move (new_custom_op_lib);
-  /* from here on, the interpreter is built with these custom ops */
   setCustomOp (op_lib, op_registerer);
 
   tflite::InterpreterBuilder (*model, resolver) (&interpreter);
@@ -1174,7 +1196,10 @@ TFLiteCore::checkSharedInterpreter (const GstTensorFilterProperties *prop)
   }
   /* shared model exists */
   else {
-    if (g_strcmp0 (prop->model_files[0], temp_interpreter->getModelPath ()) != 0) {
+    temp_interpreter->lock ();
+    int different = g_strcmp0 (prop->model_files[0], temp_interpreter->getModelPath ());
+    temp_interpreter->unlock ();
+    if (different) {
       ml_logw ("The model paths are not equal, models are not shared.");
       nnstreamer_filter_shared_model_remove (this, shared_tensor_filter_key, free_interpreter);
       g_free (shared_tensor_filter_key);
@@ -1233,55 +1258,53 @@ TFLiteCore::setAccelerator (accl_hw hw, tflite_delegate_e d)
 int
 TFLiteCore::init (tflite_option_s *option)
 {
-  interpreter->setModelPath (option->model_file);
-  interpreter->setExtDelegate (option->ext_delegate_path, option->ext_delegate_kv_table);
-  interpreter->qnn_backend_type = option->qnn_backend_type;
-  interpreter->qnn_performance_mode = option->qnn_performance_mode;
+  TFLiteInterpreter next;
+
+  next.setModelPath (option->model_file);
+  next.setExtDelegate (option->ext_delegate_path, option->ext_delegate_kv_table);
+  next.qnn_backend_type = option->qnn_backend_type;
+  next.qnn_performance_mode = option->qnn_performance_mode;
   num_threads = option->num_threads;
   int err;
 
   setAccelerator (option->accelerator, option->delegate);
   g_message ("accl = %s", get_accl_hw_str (accelerator));
 
-  if ((err = loadModel (option->custom_op_lib_path, option->custom_op_registerer))) {
+  if ((err = next.loadModel (num_threads, delegate, option->custom_op_lib_path,
+           option->custom_op_registerer))) {
     ml_loge ("Failed to load model (TensorFlow-lite interpreter->loadModel() has returned %d. Please check if the model, '%s', is accessible and compatible with the given TensorFlow-lite instance. For example, this TensorFlow-lite's version might not support the given model.\n",
         err, option->model_file);
     return -1;
   }
-  if (setInputTensorProp ()) {
+  if (next.setInputTensorProp ()) {
     ml_loge ("Failed to initialize input tensor\n");
     return -2;
   }
-  if (setOutputTensorProp ()) {
+  if (next.setOutputTensorProp ()) {
     ml_loge ("Failed to initialize output tensor\n");
     return -3;
   }
-  if (cacheInOutTensorPtr ()) {
+  if (next.cacheInOutTensorPtr ()) {
     ml_loge ("Failed to cache input and output tensors storage\n");
     return -4;
   }
-  return 0;
-}
 
-/**
- * @brief	load the tflite model
- * @note	the model will be loaded
- * @param op_lib the custom-op library to register the ops of, or nullptr
- * @param op_registerer the registerer in op_lib, or nullptr for the default
- * @return 0 if OK. non-zero if error.
- */
-int
-TFLiteCore::loadModel (const char *op_lib, const char *op_registerer)
-{
-  int err;
-
+  /* Keep the running model and its reload options intact on failure. */
+  /* The local wrapper destroys the old interpreter before its dependencies. */
   g_mutex_lock (&interpreter_lock);
   interpreter->lock ();
-  err = interpreter->loadModel (num_threads, delegate, op_lib, op_registerer);
+  /* A shared reload may have changed the model while this open was building. */
+  if (interpreter->getModelPath ()
+      && g_strcmp0 (interpreter->getModelPath (), next.getModelPath ()) != 0) {
+    interpreter->unlock ();
+    g_mutex_unlock (&interpreter_lock);
+    ml_loge ("The shared model changed while opening the filter.");
+    return -1;
+  }
+  interpreter->swapModel (next);
   interpreter->unlock ();
   g_mutex_unlock (&interpreter_lock);
-
-  return err;
+  return 0;
 }
 
 /**
@@ -1450,10 +1473,10 @@ TFLiteCore::reloadModel (const char *_model_path)
 
   interpreter_sub->setModelPath (_model_path);
   g_mutex_lock (&interpreter_lock);
+  interpreter->lock ();
   interpreter->getExtDelegate (&_ext_delegate_path, &_ext_delegate_kv);
   interpreter_sub->setExtDelegate (_ext_delegate_path, _ext_delegate_kv);
   /* a filter sharing the interpreter may replace these strings while it holds the interpreter */
-  interpreter->lock ();
   interpreter->getCustomOp (&_custom_op_lib_path, &_custom_op_registerer);
   op_lib = g_strdup (_custom_op_lib_path);
   op_registerer = g_strdup (_custom_op_registerer);
