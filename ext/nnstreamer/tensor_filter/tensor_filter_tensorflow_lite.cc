@@ -1289,8 +1289,8 @@ TFLiteCore::init (tflite_option_s *option)
     return -4;
   }
 
-  /* A failed open must leave the previous model and its reload options intact.
-   * The local wrapper releases the old interpreter before its dependencies. */
+  /* Keep the running model and its reload options intact on failure. */
+  /* The local wrapper destroys the old interpreter before its dependencies. */
   g_mutex_lock (&interpreter_lock);
   interpreter->lock ();
   /* A shared reload may have changed the model while this open was building. */
