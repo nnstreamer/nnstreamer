@@ -10484,10 +10484,26 @@ TEST (testTensorTransform, orcConvU16)
 }
 
 /**
+ * @brief Compare unsigned narrowing at and above the signed destination limit.
+ */
+template <typename Out, typename In, size_t N, typename Convert>
+static void
+check_unsigned_narrowing (Convert convert, const In (&input)[N])
+{
+  Out result[N] = {};
+  convert (result, input, N);
+  for (size_t i = 0; i < N; ++i)
+    EXPECT_EQ (result[i], static_cast<Out> (input[i])) << i;
+}
+
+/**
  * @brief Test for tensor_transform orc functions (convert s32 to other type)
  */
 TEST (testTensorTransform, orcConvS32)
 {
+  const int32_t limits[] = { 32767, 32768, 65535, 65536, -65537 };
+  check_unsigned_narrowing<uint16_t> (nns_orc_conv_s32_to_u16, limits);
+
   const guint array_size = 10;
   guint i;
 
@@ -10615,6 +10631,9 @@ TEST (testTensorTransform, orcConvS32)
  */
 TEST (testTensorTransform, orcConvU32)
 {
+  const uint32_t limits[] = { 32767, 32768, 65535, 65536, 65537 };
+  check_unsigned_narrowing<uint16_t> (nns_orc_conv_u32_to_u16, limits);
+
   const guint array_size = 10;
   guint i;
 
@@ -10742,6 +10761,11 @@ TEST (testTensorTransform, orcConvU32)
  */
 TEST (testTensorTransform, orcConvS64)
 {
+  const orc_s64_elem limits[] = { 32767, 32768, 65535, 65536, 2147483648LL,
+    4294967295LL, 4294967296LL, -4294967297LL };
+  check_unsigned_narrowing<uint16_t> (nns_orc_conv_s64_to_u16, limits);
+  check_unsigned_narrowing<uint32_t> (nns_orc_conv_s64_to_u32, limits);
+
   const guint array_size = 10;
   guint i;
 
@@ -10869,6 +10893,10 @@ TEST (testTensorTransform, orcConvS64)
  */
 TEST (testTensorTransform, orcConvU64)
 {
+  const orc_u64_elem limits[]
+      = { 2147483647U, 2147483648U, 4294967295U, 4294967296ULL, 4294967297ULL };
+  check_unsigned_narrowing<uint32_t> (nns_orc_conv_u64_to_u32, limits);
+
   const guint array_size = 10;
   guint i;
 

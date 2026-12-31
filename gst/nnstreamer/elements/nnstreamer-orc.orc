@@ -443,9 +443,8 @@ convssslw d1, s1
 .function nns_orc_conv_s32_to_u16
 .dest 2 d1 uint16_t
 .source 4 s1 int32_t
-.temp 2 t1
 
-convssslw d1, s1
+convlw d1, s1
 
 
 .function nns_orc_conv_s32_to_s32
@@ -535,7 +534,7 @@ convssslw d1, s1
 .dest 2 d1 uint16_t
 .source 4 s1 uint32_t
 
-convssslw d1, s1
+convlw d1, s1
 
 
 .function nns_orc_conv_u32_to_s32
@@ -634,8 +633,8 @@ convssslw d1, t1
 .source 8 s1 int64_t
 .temp 4 t1
 
-convsssql t1, s1
-convssslw d1, t1
+convql t1, s1
+convlw d1, t1
 
 
 .function nns_orc_conv_s64_to_s32
@@ -649,7 +648,7 @@ convsssql d1, s1
 .dest 4 d1 uint32_t
 .source 8 s1 int64_t
 
-convsssql d1, s1
+convql d1, s1
 
 
 .function nns_orc_conv_s64_to_s64
@@ -753,7 +752,7 @@ convsssql d1, s1
 .dest 4 d1 uint32_t
 .source 8 s1 uint64_t
 
-convsssql d1, s1
+convql d1, s1
 
 
 .function nns_orc_conv_u64_to_s64
