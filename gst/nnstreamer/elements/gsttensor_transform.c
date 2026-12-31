@@ -536,22 +536,66 @@ refrain_from_heavy_op_on_float16 (gulong n)
     } \
   } while (0)
 
+/* ORC convlf and convld take signed 32-bit input. Cast directly from
+ * the original integer type instead of narrowing or changing its sign. */
+#define cast_to_float(i,o,n,src,dst) do { \
+    gsize idx; \
+    for (idx = 0; idx < (n); ++idx) { \
+      src sample; \
+      dst result; \
+      nns_memcpy (&sample, (i) + idx * sizeof (src), sizeof (src)); \
+      result = (dst) sample; \
+      nns_memcpy ((o) + idx * sizeof (dst), &result, sizeof (dst)); \
+    } \
+  } while (0)
+
+#define orc_typecast_wide(i,o,n,intype,otype,intypename) do { \
+    if ((otype) == _NNS_FLOAT32) \
+      cast_to_float (i, o, n, intypename, float); \
+    else if ((otype) == _NNS_FLOAT64) \
+      cast_to_float (i, o, n, intypename, double); \
+    else \
+      orc_typecast_to (i, o, n, intype, otype, intypename); \
+  } while (0)
+
 #define orc_typecast(i,o,n,itype,otype) do { \
     switch (itype) { \
       case _NNS_INT32: orc_typecast_to (i, o, n, s32, otype, int32_t); break; \
-      case _NNS_UINT32: orc_typecast_to (i, o, n, u32, otype, uint32_t); break; \
+      case _NNS_UINT32: orc_typecast_wide (i, o, n, u32, otype, uint32_t); break; \
       case _NNS_INT16: orc_typecast_to (i, o, n, s16, otype, int16_t); break; \
       case _NNS_UINT16: orc_typecast_to (i, o, n, u16, otype, uint16_t); break; \
       case _NNS_INT8: orc_typecast_to (i, o, n, s8, otype, int8_t); break; \
       case _NNS_UINT8: orc_typecast_to (i, o, n, u8, otype, uint8_t); break; \
       case _NNS_FLOAT64: orc_typecast_to (i, o, n, f64, otype, double); break; \
       case _NNS_FLOAT32: orc_typecast_to (i, o, n, f32, otype, float); break; \
-      case _NNS_INT64: orc_typecast_to (i, o, n, s64, otype, int64_t); break; \
-      case _NNS_UINT64: orc_typecast_to (i, o, n, u64, otype, uint64_t); break; \
+      case _NNS_INT64: orc_typecast_wide (i, o, n, s64, otype, int64_t); break; \
+      case _NNS_UINT64: orc_typecast_wide (i, o, n, u64, otype, uint64_t); break; \
       case _NNS_FLOAT16: _conv_from_f16 (otype, o, i, n); break; \
       default: GST_ERROR_OBJECT (filter, "Unsupported input type %d", itype); g_assert (0); break; \
     } \
   } while (0)
+
+/**
+ * @brief Add or multiply without the 32-bit parameters of the ORC kernels.
+ *
+ * The low 64 bits of the result are the same for signed and unsigned
+ * operands. Use unsigned arithmetic and allow unaligned tensor buffers.
+ */
+static inline void
+operate_int64 (uint8_t * data, gsize n, uint64_t operand,
+    tensor_transform_operator op)
+{
+  gsize idx;
+
+  for (idx = 0; idx < n; ++idx) {
+    uint64_t value;
+
+    nns_memcpy (&value, data, sizeof (value));
+    value = op == GTT_OP_ADD ? value + operand : value * operand;
+    nns_memcpy (data, &value, sizeof (value));
+    data += sizeof (value);
+  }
+}
 
 #define orc_operator_func(i,n,v,opfunc,op) do { \
     switch ((v)->type) { \
@@ -563,8 +607,8 @@ refrain_from_heavy_op_on_float16 (gulong n)
       case _NNS_UINT8: opfunc (u8) ((gpointer) i, (v)->data._uint8_t, n); break; \
       case _NNS_FLOAT64: opfunc (f64) ((gpointer) i, (v)->data._double, n); break; \
       case _NNS_FLOAT32: opfunc (f32) ((gpointer) i, (v)->data._float, n); break; \
-      case _NNS_INT64: opfunc (s64) ((gpointer) i, (v)->data._int64_t, n); break; \
-      case _NNS_UINT64: opfunc (u64) ((gpointer) i, (v)->data._uint64_t, n); break; \
+      case _NNS_INT64: operate_int64 (i, n, (v)->data._int64_t, op); break; \
+      case _NNS_UINT64: operate_int64 (i, n, (v)->data._uint64_t, op); break; \
       case _NNS_FLOAT16: _op_float16 (i, n, (v)->data._float16, op); break; \
       default: GST_ERROR_OBJECT (filter, "Unsupported type %d", (v)->type); g_assert (0); break; \
     } \
@@ -1559,11 +1603,15 @@ gst_tensor_transform_arithmetic (GstTensorTransform * filter,
 #ifdef HAVE_ORC
   if (filter->acceleration) {
     walk = filter->operators;
-    /**
-     * Typecast should be called at the first.
-     * Do the typecast. If in/out type is same, this will copy the input array to output.
-     */
-    orc_typecast (inptr, outptr, num, in_info->type, out_info->type);
+    /* Copy unchanged 64-bit integers before operating on them. The
+     * length passed to orc_memcpy is an int in bytes, not elements. */
+    if (in_info->type == out_info->type &&
+        num <= G_MAXINT / sizeof (uint64_t) &&
+        (out_info->type == _NNS_INT64 || out_info->type == _NNS_UINT64)) {
+      nns_memcpy (outptr, inptr, num * sizeof (uint64_t));
+    } else {
+      orc_typecast (inptr, outptr, num, in_info->type, out_info->type);
+    }
 
     if (!filter->data_arithmetic.per_channel_arith) {
       while (walk) {
