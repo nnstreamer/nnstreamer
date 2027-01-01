@@ -536,8 +536,10 @@ refrain_from_heavy_op_on_float16 (gulong n)
     } \
   } while (0)
 
-/* ORC convlf and convld take signed 32-bit input. Cast directly from
- * the original integer type instead of narrowing or changing its sign. */
+/**
+ * @brief Cast wide integers directly to avoid the signed 32-bit input
+ * required by ORC convlf and convld.
+ */
 #define cast_to_float(i,o,n,src,dst) do { \
     gsize idx; \
     for (idx = 0; idx < (n); ++idx) { \
@@ -1603,8 +1605,7 @@ gst_tensor_transform_arithmetic (GstTensorTransform * filter,
 #ifdef HAVE_ORC
   if (filter->acceleration) {
     walk = filter->operators;
-    /* Copy unchanged 64-bit integers before operating on them. The
-     * length passed to orc_memcpy is an int in bytes, not elements. */
+    /* orc_memcpy takes the byte count as an int. */
     if (in_info->type == out_info->type &&
         num <= G_MAXINT / sizeof (uint64_t) &&
         (out_info->type == _NNS_INT64 || out_info->type == _NNS_UINT64)) {
