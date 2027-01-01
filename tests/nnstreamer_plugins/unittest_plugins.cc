@@ -4095,6 +4095,101 @@ _new_transform_static_harness (tensor_transform_mode mode, const gchar *option,
 }
 
 /**
+ * @brief Check the same samples with and without acceleration.
+ */
+template <typename In, typename Out>
+static void
+_check_wide_transform (tensor_transform_mode mode, const gchar *option,
+    tensor_type type, const In (&input)[4], const Out (&expected)[4])
+{
+  for (gint accel = 0; accel < 2; ++accel) {
+    SCOPED_TRACE (option);
+    SCOPED_TRACE (accel);
+    GstHarness *h = _new_transform_static_harness (mode, option, accel, type, "2:2", FALSE);
+    ASSERT_NE (h, nullptr);
+    GstBuffer *in = gst_harness_create_buffer (h, sizeof (input));
+    gst_buffer_fill (in, 0, input, sizeof (input));
+    ASSERT_EQ (gst_harness_push (h, in), GST_FLOW_OK);
+    GstBuffer *out = gst_harness_try_pull (h);
+    ASSERT_NE (out, nullptr);
+    Out result[4] = {};
+    EXPECT_EQ (gst_buffer_get_size (out), sizeof (result));
+    EXPECT_EQ (gst_buffer_extract (out, 0, result, sizeof (result)), sizeof (result));
+    for (guint i = 0; i < G_N_ELEMENTS (result); ++i)
+      EXPECT_EQ (result[i], expected[i]) << i;
+    gst_buffer_unref (out);
+    gst_harness_teardown (h);
+  }
+}
+
+/**
+ * @brief Cast integers outside the signed 32-bit range to float and double.
+ */
+TEST (testTensorTransform, wideIntegerCast)
+{
+  const uint32_t u32[] = { 17, G_MAXINT32, 2147483648U, G_MAXUINT32 };
+  const int64_t s64[] = { 17, -17, 4294967297LL, -4294967297LL };
+  const uint64_t u64[] = { 17, 2147483648U, 4294967297ULL, 8000000000ULL };
+  const double u32d[] = { 17, 2147483647., 2147483648., 4294967295. };
+  const double s64d[] = { 17, -17, 4294967297., -4294967297. };
+  const double u64d[] = { 17, 2147483648., 4294967297., 8000000000. };
+  const float u32f[] = { 17, 2147483648.f, 2147483648.f, 4294967296.f };
+  const float s64f[] = { 17, -17, 4294967296.f, -4294967296.f };
+  const float u64f[] = { 17, 2147483648.f, 4294967296.f, 8000000000.f };
+
+  _check_wide_transform (GTT_TYPECAST, "float64", _NNS_UINT32, u32, u32d);
+  _check_wide_transform (GTT_TYPECAST, "float64", _NNS_INT64, s64, s64d);
+  _check_wide_transform (GTT_TYPECAST, "float64", _NNS_UINT64, u64, u64d);
+  _check_wide_transform (GTT_TYPECAST, "float32", _NNS_UINT32, u32, u32f);
+  _check_wide_transform (GTT_TYPECAST, "float32", _NNS_INT64, s64, s64f);
+  _check_wide_transform (GTT_TYPECAST, "float32", _NNS_UINT64, u64, u64f);
+}
+
+/**
+ * @brief Preserve the width of both the samples and the arithmetic operands.
+ */
+TEST (testTensorTransform, wideIntegerArithmetic)
+{
+  const uint64_t u[] = { 0, 1, 4294967297ULL, 8000000000ULL };
+  const uint64_t sums[] = { 4294967297ULL, 4294967298ULL, 8589934594ULL, 12294967297ULL };
+  const int64_t s[] = { -1, 1, -4294967297LL, 4294967297LL };
+  const int64_t products[] = { 8589934594LL, 1, 2, 4294967297LL };
+  const double doubles[] = { 1, 2, 4294967298., 8000000001. };
+
+  _check_wide_transform (GTT_ARITHMETIC, "mul:1", _NNS_UINT64, u, u);
+  _check_wide_transform (GTT_ARITHMETIC, "add:4294967297", _NNS_UINT64, u, sums);
+  _check_wide_transform (GTT_ARITHMETIC, "typecast:float64,add:1", _NNS_UINT64, u, doubles);
+  _check_wide_transform (GTT_ARITHMETIC,
+      "per-channel:true@0,add:4294967298@0,mul:2@0", _NNS_INT64, s, products);
+}
+
+/**
+ * @brief A short buffer must not enter the wide conversion loop.
+ */
+TEST (testTensorTransform, wideIntegerShortInput_n)
+{
+  GstHarness *h = _new_transform_static_harness (
+      GTT_TYPECAST, "float64", TRUE, _NNS_UINT64, "2:2", FALSE);
+  ASSERT_NE (h, nullptr);
+  EXPECT_EQ (_push_tensor_of_size (h, 3 * sizeof (uint64_t)), GST_FLOW_ERROR);
+  EXPECT_EQ (gst_harness_buffers_received (h), 0U);
+  gst_harness_teardown (h);
+}
+
+/**
+ * @brief Reject a channel outside the wide integer tensor.
+ */
+TEST (testTensorTransform, wideIntegerInvalidChannel_n)
+{
+  GstHarness *h = _new_transform_static_harness (GTT_ARITHMETIC,
+      "per-channel:true@0,mul:4294967297@2", TRUE, _NNS_INT64, "2:2", FALSE);
+  ASSERT_NE (h, nullptr);
+  EXPECT_EQ (_push_tensor_of_size (h, 4 * sizeof (int64_t)), GST_FLOW_ERROR);
+  EXPECT_EQ (gst_harness_buffers_received (h), 0U);
+  gst_harness_teardown (h);
+}
+
+/**
  * @brief Test for tensor_transform, the modes only moving the elements take
  *        float16 on every build (item G4 of #4960).
  */
