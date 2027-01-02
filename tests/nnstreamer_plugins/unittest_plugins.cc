@@ -6366,6 +6366,35 @@ _check_mixed_operands (const gchar *option, gboolean acceleration, const float *
 }
 
 /**
+ * @brief Keep integer divisors above INT64_MAX exact on both arithmetic paths.
+ */
+TEST (testTensorTransform, arithmeticUint64Divisor)
+{
+  const guint64 high = G_GUINT64_CONSTANT (1) << 63;
+  const guint64 input[] = { high - 1, high, G_MAXUINT64 - 1, G_MAXUINT64 };
+  const guint64 expected[] = { 0, 1, 1, 1 };
+
+  for (guint accel = 0; accel < 2; ++accel) {
+    GstHarness *h = _new_transform_static_harness (GTT_ARITHMETIC,
+        "div:9223372036854775808", (gboolean) accel, _NNS_UINT64, "4", FALSE);
+    ASSERT_TRUE (h != NULL);
+    GstBuffer *buf = gst_harness_create_buffer (h, sizeof (input));
+    ASSERT_EQ (gst_buffer_fill (buf, 0, input, sizeof (input)), sizeof (input));
+    ASSERT_EQ (gst_harness_push (h, buf), GST_FLOW_OK);
+
+    GstBuffer *out = gst_harness_try_pull (h);
+    ASSERT_TRUE (out != NULL);
+    guint64 result[G_N_ELEMENTS (input)] = {};
+    ASSERT_EQ (gst_buffer_extract (out, 0, result, sizeof (result)), sizeof (result));
+    for (guint i = 0; i < G_N_ELEMENTS (input); ++i)
+      EXPECT_EQ (result[i], expected[i]) << "acceleration " << accel << ", index " << i;
+
+    gst_buffer_unref (out);
+    gst_harness_teardown (h);
+  }
+}
+
+/**
  * @brief Preserve fractional arithmetic operands across mixed tensor buffers.
  */
 TEST (testTensorTransform, arithmeticMixedOperands)
