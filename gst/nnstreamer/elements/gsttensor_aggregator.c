@@ -932,17 +932,14 @@ gst_tensor_aggregator_chain (GstPad * pad, GstObject * parent, GstBuffer * buf)
       fd = self->in_config.rate_d;
 
       if (fn > 0 && fd > 0) {
-        if (GST_CLOCK_TIME_IS_VALID (pts)) {
-          pts +=
-              gst_util_uint64_scale_int (pts_dist * fd, GST_SECOND,
-              fn * frame_size);
-        }
+        /* The frame size times the rate numerator may exceed G_MAXINT. */
+        guint64 num = GST_SECOND * fd;
+        guint64 denom = (guint64) fn * frame_size;
 
-        if (GST_CLOCK_TIME_IS_VALID (dts)) {
-          dts +=
-              gst_util_uint64_scale_int (dts_dist * fd, GST_SECOND,
-              fn * frame_size);
-        }
+        if (GST_CLOCK_TIME_IS_VALID (pts))
+          pts += gst_util_uint64_scale (pts_dist, num, denom);
+        if (GST_CLOCK_TIME_IS_VALID (dts))
+          dts += gst_util_uint64_scale (dts_dist, num, denom);
       }
     }
 

@@ -306,6 +306,36 @@ TEST (testTensorAggregatorInputSize, oneFrameShort_n)
 }
 
 /**
+ * @brief Splitting a tensor must preserve the frame interval at wide byte rates.
+ */
+TEST (testTensorAggregatorTimestamp, wideByteRate)
+{
+  GstHarness *h = gst_harness_new ("tensor_aggregator");
+  GstCaps *caps = _aggr_caps_new ("224:224:2");
+  gst_caps_set_simple (caps, "framerate", GST_TYPE_FRACTION, 30000, 1001, NULL);
+  g_object_set (h->element, "frames-in", 2, "frames-out", 1, "frames-dim", 2, NULL);
+  gst_harness_set_src_caps (h, caps);
+
+  /* 224 * 224 * 4 bytes times 30000 exceeds the range of a signed int. */
+  GstBuffer *in = gst_harness_create_buffer (h, 224 * 224 * 2 * sizeof (gint32));
+  GST_BUFFER_PTS (in) = 2 * GST_SECOND;
+  GST_BUFFER_DTS (in) = GST_SECOND;
+  EXPECT_EQ (gst_harness_push (h, in), GST_FLOW_OK);
+  EXPECT_EQ (gst_harness_buffers_received (h), 2U);
+
+  for (guint i = 0; i < 2; ++i) {
+    GstBuffer *out = gst_harness_try_pull (h);
+    ASSERT_NE (out, nullptr);
+    GstClockTime offset = i * (GST_SECOND * 1001 / 30000);
+    EXPECT_EQ (GST_BUFFER_PTS (out), 2 * GST_SECOND + offset);
+    EXPECT_EQ (GST_BUFFER_DTS (out), GST_SECOND + offset);
+    gst_buffer_unref (out);
+  }
+
+  gst_harness_teardown (h);
+}
+
+/**
  * @brief Valid input aggregates across buffers on the adapter path.
  */
 TEST (testTensorAggregatorInputSize, validInput)
