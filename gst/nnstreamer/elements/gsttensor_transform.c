@@ -848,11 +848,16 @@ gst_tensor_transform_set_option_data (GstTensorTransform * filter)
 
                   val = g_ascii_strtod (values[0], NULL);
                   gst_tensor_data_set (&op_s->value, _NNS_FLOAT64, &val);
-                } else {
+                } else if (values[0][0] == '-') {
                   int64_t val;
 
                   val = g_ascii_strtoll (values[0], NULL, 10);
                   gst_tensor_data_set (&op_s->value, _NNS_INT64, &val);
+                } else {
+                  /* A uint64 operand may exceed the signed parser's range. */
+                  uint64_t val = g_ascii_strtoull (values[0], NULL, 10);
+
+                  gst_tensor_data_set (&op_s->value, _NNS_UINT64, &val);
                 }
 
                 if (filter->data_arithmetic.per_channel_arith && num_values > 1) {
